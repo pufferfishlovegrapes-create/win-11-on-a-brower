@@ -42,7 +42,7 @@ subprocess.run([compiler, "-c", "boot.S", "-o", "boot.o"], check=True)
 subprocess.run([objcopy, "-O", "binary", "-j", ".text", "boot.o", "boot.bin"], check=True)
 uefi = "--uefi" in sys.argv
 if uefi:
-    names.append("qemu-efi-aarch64")
+    names.extend(["qemu-efi-aarch64", "seabios"])
 packages = package_index()
 output = io.BytesIO()
 with tarfile.open(fileobj=output, mode="w") as archive:
@@ -52,7 +52,7 @@ with tarfile.open(fileobj=output, mode="w") as archive:
             with tarfile.open(fileobj=io.BytesIO(data)) as source:
                 for entry in source:
                     library = ".so" in entry.name and "/lib/aarch64-linux-gnu/" in entry.name
-                    if library or entry.name.endswith(("/qemu-system-aarch64", "/QEMU_EFI.fd")):
+                    if library or entry.name.endswith(("/qemu-system-aarch64", "/QEMU_EFI.fd", "/vgabios-ramfb.bin")):
                         archive.addfile(entry, source.extractfile(entry) if entry.isfile() else None)
 if __name__ == "__main__":
     subprocess.run(["node", "tcg.mjs"] + (["--uefi"] if uefi else []), input=output.getvalue(), check=True)
