@@ -1,4 +1,4 @@
-import {createKernel, CowDisk, SparseBase} from "/dist/web.mjs";
+import {createKernel, openDataDisk, CowDisk, SparseBase} from "/dist/web.mjs";
 
 const canvas = document.querySelector("canvas");
 const status = document.querySelector("#status");
@@ -21,18 +21,37 @@ async function load(path) {
     if (!response.ok) throw Error(path + " HTTP " + response.status);
     return response.blob();
 }
+export async function systemDisk(name = "windows11-arm64") {
+    const disk = await openDataDisk({
+        name, template: {size: 80 * 1024 ** 3, blockSize: 4096, indices: []},
+        onError(error) {
+            document.querySelector("#storage").textContent = "Disk save failed: " + error;
+        }
+    });
+    if (!disk.persistent) throw Error("Browser storage unavailable. Enable IndexedDB and reload.");
+    return disk;
+}
 async function boot() {
     const iso = document.querySelector("#media").files[0];
     if (iso && (!iso.size || iso.size % 2048)) throw Error("Select an intact ARM64 ISO");
     document.querySelector("#start").disabled = true;
     status.textContent = "Loading Debian and QEMU…";
     const [debian, tools] = await Promise.all([load("/debian.erofs"), load("/tools.tar")]);
-    const disks = [blank(4), blank(80)];
+    const disks = [blank(4), await systemDisk()];
     if (iso) disks.push(readOnlyDisk(iso));
     const vm = await createKernel({
         kernel: "/kernel.wasm", distro: readOnlyDisk(debian), disks,
         memoryMiB: 1536, cpus: 1, log: console.log
     });
+    try {
+        await displayMachine(vm, iso, tools);
+        await disks[1].flush();
+    } finally {
+        await vm.stop();
+    }
+}
+
+async function displayMachine(vm, iso, tools) {
     const run = cmd => vm.exec("bash", ["-ec", cmd], {user:"root"});
     const unpack = await vm.exec("tar", ["xf", "-", "-C", "/tmp"], {
         user:"root", input:new Uint8Array(await tools.arrayBuffer())
@@ -84,8 +103,14 @@ async function boot() {
             ? "Display connected · Waiting for firmware"
             : "Live display · Click the screen to use the keyboard";
     }
+    await run("sync");
 }
-document.querySelector("#start").onclick = () => boot().catch(error => {
+document.querySelector("#start").onclick = () => navigator.locks.request(
+    "windows11-arm64", {ifAvailable:true}, async lock => {
+        if (!lock) throw Error("Close the running machine in the other tab first.");
+        await boot();
+    }
+).catch(error => {
     status.textContent = error.message;
     console.error(error);
 });
