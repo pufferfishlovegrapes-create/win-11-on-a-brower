@@ -54,4 +54,5 @@ with tarfile.open(fileobj=output, mode="w") as archive:
                     library = ".so" in entry.name and "/lib/aarch64-linux-gnu/" in entry.name
                     if library or entry.name.endswith(("/qemu-system-aarch64", "/QEMU_EFI.fd")):
                         archive.addfile(entry, source.extractfile(entry) if entry.isfile() else None)
-subprocess.run(["node", "tcg.mjs"] + (["--uefi"] if uefi else []), input=output.getvalue(), check=True)
+if __name__ == "__main__":
+    subprocess.run(["node", "tcg.mjs"] + (["--uefi"] if uefi else []), input=output.getvalue(), check=True)
