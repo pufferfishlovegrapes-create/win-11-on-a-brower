@@ -58,7 +58,7 @@ async function displayMachine(vm, iso, tools) {
     });
     if (unpack.exitCode) throw Error(unpack.stderr);
     status.textContent = "Starting ARM64 UEFI…";
-    const media = iso ? "-drive if=none,id=cd,format=raw,readonly=on,media=cdrom,file=/dev/wdd -device usb-storage,drive=cd,bootindex=1" : "";
+    const media = iso ? "-drive if=none,id=cd,format=raw,readonly=on,media=cdrom,file=/dev/wdd -device usb-bot,id=optical -device scsi-cd,bus=optical.0,drive=cd,bootindex=1" : "";
     const proc = await vm.spawn("bash", ["-ec", `
         cd /tmp
         export LD_LIBRARY_PATH=/tmp/usr/lib/aarch64-linux-gnu
