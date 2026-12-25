@@ -4,13 +4,25 @@ const canvas = document.querySelector("canvas");
 const status = document.querySelector("#status");
 const output = document.querySelector("pre");
 const blank = gib => new CowDisk(new SparseBase(gib * 1024 ** 3, new Map()));
-function readOnlyDisk(file) {
+export function readOnlyDisk(file, progress) {
+    let total = 0;
     return {
         size: file.size, readOnly: true,
         async read(offset, views) {
-            for (const view of views) {
-                view.set(new Uint8Array(await file.slice(offset, offset + view.length).arrayBuffer()));
-                offset += view.length;
+            const length = views.reduce((sum, view) => sum + view.byteLength, 0);
+            try {
+                const bytes = new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+                if (bytes.length !== length) throw Error("Incomplete media read");
+                let cursor = 0;
+                for (const view of views) {
+                    view.set(bytes.subarray(cursor, cursor + view.byteLength));
+                    cursor += view.byteLength;
+                }
+                total += length;
+                if (progress) progress.textContent = `ISO reads: ${(total / 1048576).toFixed(3)} MiB · Last offset: ${offset}`;
+            } catch (error) {
+                if (progress) progress.textContent = `ISO read failed at byte ${offset}: ${error.message}`;
+                throw error;
             }
         },
         write() { throw Error("Read-only media"); }
@@ -38,7 +50,12 @@ async function boot() {
     status.textContent = "Loading Debian and QEMU…";
     const [debian, tools] = await Promise.all([load("/debian.erofs"), load("/tools.tar")]);
     const disks = [blank(4), await systemDisk()];
-    if (iso) disks.push(readOnlyDisk(iso));
+    if (iso) {
+        const progress = document.createElement("p");
+        progress.textContent = "Waiting for the first ISO read…";
+        status.after(progress);
+        disks.push(readOnlyDisk(iso, progress));
+    }
     const vm = await createKernel({
         kernel: "/kernel.wasm", distro: readOnlyDisk(debian), disks,
         memoryMiB: 1536, cpus: 1, log: console.log
@@ -66,7 +83,7 @@ async function displayMachine(vm, iso, tools) {
         test "$(cat /sys/block/wdc/size)" = 167772160
         exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg \\
             -object memory-backend-file,id=ram,size=4G,mem-path=/dev/wdb,share=on \\
-            -smp 2 -m 4G -nodefaults -display none -device ramfb -monitor stdio \\
+            -smp 2 -m 4G -nodefaults -display none -L usr/share/seabios -device ramfb -monitor stdio \\
             -bios usr/share/qemu-efi-aarch64/QEMU_EFI.fd -device qemu-xhci -device usb-kbd -device usb-tablet \\
             -drive if=none,id=system,file=/dev/wdc,format=raw -device nvme,drive=system,serial=WIN11,bootindex=2 ${media}
     `], {user:"root",pty:false});
