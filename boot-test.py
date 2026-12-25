@@ -4,6 +4,7 @@ import hashlib
 import io
 import lzma
 import os
+import sys
 import subprocess
 import tarfile
 
@@ -39,6 +40,9 @@ compiler = os.getenv("CC", "aarch64-linux-gnu-gcc")
 objcopy = os.getenv("OBJCOPY", "aarch64-linux-gnu-objcopy")
 subprocess.run([compiler, "-c", "boot.S", "-o", "boot.o"], check=True)
 subprocess.run([objcopy, "-O", "binary", "-j", ".text", "boot.o", "boot.bin"], check=True)
+uefi = "--uefi" in sys.argv
+if uefi:
+    names.append("qemu-efi-aarch64")
 packages = package_index()
 output = io.BytesIO()
 with tarfile.open(fileobj=output, mode="w") as archive:
@@ -48,6 +52,6 @@ with tarfile.open(fileobj=output, mode="w") as archive:
             with tarfile.open(fileobj=io.BytesIO(data)) as source:
                 for entry in source:
                     library = ".so" in entry.name and "/lib/aarch64-linux-gnu/" in entry.name
-                    if library or entry.name.endswith("/qemu-system-aarch64"):
+                    if library or entry.name.endswith(("/qemu-system-aarch64", "/QEMU_EFI.fd")):
                         archive.addfile(entry, source.extractfile(entry) if entry.isfile() else None)
-subprocess.run(["node", "tcg.mjs"], input=output.getvalue(), check=True)
+subprocess.run(["node", "tcg.mjs"] + (["--uefi"] if uefi else []), input=output.getvalue(), check=True)
