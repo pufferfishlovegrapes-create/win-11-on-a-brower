@@ -1,0 +1,91 @@
+import {createKernel, CowDisk, SparseBase} from "/dist/web.mjs";
+
+const canvas = document.querySelector("canvas");
+const status = document.querySelector("#status");
+const output = document.querySelector("pre");
+const blank = gib => new CowDisk(new SparseBase(gib * 1024 ** 3, new Map()));
+function readOnlyDisk(file) {
+    return {
+        size: file.size, readOnly: true,
+        async read(offset, views) {
+            for (const view of views) {
+                view.set(new Uint8Array(await file.slice(offset, offset + view.length).arrayBuffer()));
+                offset += view.length;
+            }
+        },
+        write() { throw Error("Read-only media"); }
+    };
+}
+async function load(path) {
+    const response = await fetch(path);
+    if (!response.ok) throw Error(path + " HTTP " + response.status);
+    return response.blob();
+}
+async function boot() {
+    const iso = document.querySelector("#media").files[0];
+    if (iso && (!iso.size || iso.size % 2048)) throw Error("Select an intact ARM64 ISO");
+    document.querySelector("#start").disabled = true;
+    status.textContent = "Loading Debian and QEMU…";
+    const [debian, tools] = await Promise.all([load("/debian.erofs"), load("/tools.tar")]);
+    const disks = [blank(4), blank(80)];
+    if (iso) disks.push(readOnlyDisk(iso));
+    const vm = await createKernel({
+        kernel: "/kernel.wasm", distro: readOnlyDisk(debian), disks,
+        memoryMiB: 1536, cpus: 1, log: console.log
+    });
+    const run = cmd => vm.exec("bash", ["-ec", cmd], {user:"root"});
+    const unpack = await vm.exec("tar", ["xf", "-", "-C", "/tmp"], {
+        user:"root", input:new Uint8Array(await tools.arrayBuffer())
+    });
+    if (unpack.exitCode) throw Error(unpack.stderr);
+    status.textContent = "Starting ARM64 UEFI…";
+    const media = iso ? "-drive if=none,id=cd,format=raw,readonly=on,media=cdrom,file=/dev/wdd -device usb-storage,drive=cd,bootindex=1" : "";
+    const proc = await vm.spawn("bash", ["-ec", `
+        cd /tmp
+        export LD_LIBRARY_PATH=/tmp/usr/lib/aarch64-linux-gnu
+        test "$(cat /sys/block/wdb/size)" = 8388608
+        test "$(cat /sys/block/wdc/size)" = 167772160
+        exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg \\
+            -object memory-backend-file,id=ram,size=4G,mem-path=/dev/wdb,share=on \\
+            -smp 2 -m 4G -nodefaults -display none -device ramfb -monitor stdio \\
+            -bios usr/share/qemu-efi-aarch64/QEMU_EFI.fd -device qemu-xhci -device usb-kbd -device usb-tablet \\
+            -drive if=none,id=system,file=/dev/wdc,format=raw -device nvme,drive=system,serial=WIN11,bootindex=2 ${media}
+    `], {user:"root",pty:false});
+    let active = true;
+    const writer = proc.stdin.getWriter();
+    const send = cmd => writer.write(new TextEncoder().encode(cmd + "\n"));
+    async function drain(stream, monitor = false) {
+        for await (const text of stream.pipeThrough(new TextDecoderStream())) {
+            if (monitor) continue;
+            output.textContent = (output.textContent + text.replace(/\x1b\[[0-9;]*[A-Za-z]/g,"")).slice(-1200);
+        }
+    }
+    drain(proc.stdout, true);
+    drain(proc.stderr);
+    proc.ended.then(() => { active = false; status.textContent = "QEMU stopped"; });
+    canvas.focus();
+    canvas.onkeydown = event => {
+        const key = ({Enter:"ret",Escape:"esc",ArrowUp:"up",ArrowDown:"down",ArrowLeft:"left",ArrowRight:"right",Backspace:"backspace",Tab:"tab"," ":"spc"})[event.key]
+            || (/^[a-z0-9]$/i.test(event.key) && event.key.toLowerCase());
+        if (key) { event.preventDefault(); send("sendkey " + key); }
+    };
+    while (active) {
+        await send("screendump /tmp/new.png -f png");
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const frame = await run("if test -s /tmp/new.png; then mv /tmp/new.png /tmp/frame.png; base64 -w0 /tmp/frame.png; fi");
+        if (!frame.stdout || !active) continue;
+        const image = new Image();
+        image.src = "data:image/png;base64," + frame.stdout;
+        try { await image.decode(); } catch { continue; }
+        canvas.width = image.width;
+        canvas.height = image.height;
+        canvas.getContext("2d").drawImage(image,0,0);
+        status.textContent = image.width === 640 && image.height === 480
+            ? "Display connected · Waiting for firmware"
+            : "Live display · Click the screen to use the keyboard";
+    }
+}
+document.querySelector("#start").onclick = () => boot().catch(error => {
+    status.textContent = error.message;
+    console.error(error);
+});
