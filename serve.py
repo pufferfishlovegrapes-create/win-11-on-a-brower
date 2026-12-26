@@ -4,6 +4,8 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import runpy
 import sys
+import threading
+import subprocess
 
 root = Path(os.getenv("UNKERNEL_ROOT", "../web-luix-thing"))
 sys.argv = ["boot-test.py", "--uefi"]
@@ -33,4 +35,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever()
+with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as backend:
+    threading.Thread(target=backend.serve_forever, daemon=True).start()
+    try:
+        subprocess.run(["node", "gateway.mjs", str(backend.server_port)], check=True)
+    finally:
+        backend.shutdown()
