@@ -172,6 +172,21 @@ async function displayMachine(vm, iso, tools) {
         bus.devices.filter(device => device.class_info.class === 0x0200)));
     // Read the PL011 console independently of framebuffer updates.
     let serialTail = "";
+    let fault = "";
+    async function reportFault(address) {
+        fault = "ARM64 firmware exception at " + address;
+        status.textContent = fault;
+        // Use only a hexadecimal address from the guest, never arbitrary monitor input.
+        const inspect = line => command("human-monitor-command", {"command-line": line, "cpu-index": 0});
+        try {
+            const instruction = await inspect("x /4i " + address);
+            const registers = await inspect("info registers");
+            output.textContent = [fault, instruction, registers].join("\n");
+            console.error(output.textContent);
+        } catch (error) {
+            console.warn("Could not inspect CPU", error);
+        }
+    }
     async function readFirmware() {
         if (!active) return;
         try {
@@ -181,7 +196,9 @@ async function displayMachine(vm, iso, tools) {
                 console.debug("ARM64 UART", text);
                 serialTail = (serialTail + text).slice(-4096);
                 if (/Synchronous Exception|ASSERT_FAILED|Fatal Exception/i.test(serialTail)) {
-                    output.textContent = serialTail;
+                    if (!fault) output.textContent = serialTail;
+                    const match = /Synchronous Exception at (0x[0-9a-f]{1,16})\b/i.exec(serialTail);
+                    if (match && !fault) await reportFault(match[1]);
                 }
             }
             if (active) setTimeout(readFirmware, 3000);
@@ -287,9 +304,9 @@ async function displayMachine(vm, iso, tools) {
         unchanged = 0;
         nextFrame = Math.min(nextFrame, now + 20);
         context.putImageData(image, 0, 0);
-        status.textContent = image.width === 640 && image.height === 480
+        status.textContent = fault || (image.width === 640 && image.height === 480
             ? "Display connected · Waiting for firmware"
-            : "Live display · Click the screen to use the keyboard";
+            : "Live display · Click the screen to use the keyboard");
     }
 
 }
