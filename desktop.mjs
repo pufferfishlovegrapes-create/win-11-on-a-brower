@@ -84,9 +84,13 @@ async function boot() {
     });
     try {
         await displayMachine(vm, iso, tools);
-        await disks[1].flush();
     } finally {
-        await vm.stop();
+        try {
+            await vm.exec("sync", [], {user: "root"});
+            await disks[1].flush();
+        } finally {
+            await vm.stop();
+        }
     }
 }
 
@@ -105,44 +109,136 @@ async function displayMachine(vm, iso, tools) {
         test "$(cat /sys/block/wdc/size)" = 167772160
         exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg \\
             -object memory-backend-file,id=ram,size=4G,mem-path=/dev/wdb,share=on \\
-            -smp 2 -m 4G -nodefaults -display none -L usr/share/seabios -device ramfb -monitor stdio \\
+            -smp 2 -m 4G -nodefaults -display none -L usr/share/seabios -device ramfb -qmp stdio \\
             -bios usr/share/qemu-efi-aarch64/QEMU_EFI.fd -device qemu-xhci -device usb-kbd -device usb-tablet \\
             -drive if=none,id=system,file=/dev/wdc,format=raw -device nvme,drive=system,serial=WIN11,bootindex=2 ${media}
     `], {user:"root",pty:false});
     let active = true;
     const writer = proc.stdin.getWriter();
-    const send = cmd => writer.write(new TextEncoder().encode(cmd + "\n"));
-    async function drain(stream, monitor = false) {
-        for await (const text of stream.pipeThrough(new TextDecoderStream())) {
-            if (monitor) continue;
-            output.textContent = (output.textContent + text.replace(/\x1b\[[0-9;]*[A-Za-z]/g,"")).slice(-1200);
+    let sequence = 0;
+    const pending = new Map();
+    function command(execute, args = {}) {
+        const id = ++sequence;
+        const line = JSON.stringify({execute, arguments: args, id}) + "\n";
+        return new Promise((resolve, reject) => {
+            pending.set(id, {resolve, reject});
+            writer.write(new TextEncoder().encode(line)).catch(error => {
+                pending.delete(id);
+                reject(error);
+            });
+        });
+    }
+    async function monitor() {
+        let buffer = "";
+        for await (const text of proc.stdout.pipeThrough(new TextDecoderStream())) {
+            buffer += text;
+            const lines = buffer.split("\n");
+            buffer = lines.pop();
+            for (const line of lines) {
+                if (!line.trim()) continue;
+                const response = JSON.parse(line);
+                const request = pending.get(response.id);
+                if (!request) continue;
+                pending.delete(response.id);
+                if (response.error) request.reject(Error(response.error.desc));
+                else request.resolve(response.return);
+            }
         }
     }
-    drain(proc.stdout, true);
-    drain(proc.stderr);
-    proc.ended.then(() => { active = false; status.textContent = "QEMU stopped"; });
+    function disconnect(error) {
+        active = false;
+        for (const request of pending.values()) request.reject(error);
+        pending.clear();
+        status.textContent = error.message;
+    }
+    monitor().catch(disconnect);
+    proc.stderr.pipeThrough(new TextDecoderStream()).pipeTo(new WritableStream({
+        write(text) { output.textContent = (output.textContent + text).slice(-1200); }
+    })).catch(disconnect);
+    proc.ended.then(() => disconnect(Error("QEMU stopped")));
+    await command("qmp_capabilities");
+    // Refresh promptly after input while leaving CPU time for boot when idle.
+    let wakeDisplay;
+    let inputUntil = 0;
+    function input(name, args) {
+        if (!active) return;
+        inputUntil = performance.now() + 2000;
+        wakeDisplay?.();
+        return command(name, args).catch(error => { output.textContent = error.message; });
+    }
     canvas.focus();
+    function pointer(event, button) {
+        const rect = canvas.getBoundingClientRect();
+        const absolute = fraction => Math.round(Math.min(1, Math.max(0, fraction)) * 32767);
+        const events = [
+            {type: "abs", data: {axis: "x", value: absolute((event.clientX - rect.left) / rect.width)}},
+            {type: "abs", data: {axis: "y", value: absolute((event.clientY - rect.top) / rect.height)}}
+        ];
+        if (button !== undefined) events.push({type: "btn", data: {button: "left", down: button}});
+        return input("input-send-event", {events});
+    }
+    let moving = false;
+    let latest;
+    canvas.onpointermove = async event => {
+        latest = event;
+        if (moving) return;
+        moving = true;
+        while (latest) {
+            const next = latest;
+            latest = undefined;
+            await pointer(next);
+        }
+        moving = false;
+    };
+    canvas.onpointerdown = event => {
+        if (event.button !== 0) return;
+        latest = undefined;
+        canvas.setPointerCapture(event.pointerId);
+        pointer(event, true);
+    };
+    canvas.onpointerup = canvas.onpointercancel = event => {
+        if (!canvas.hasPointerCapture(event.pointerId)) return;
+        latest = undefined;
+        pointer(event, false);
+    };
     canvas.onkeydown = event => {
         const key = ({Enter:"ret",Escape:"esc",ArrowUp:"up",ArrowDown:"down",ArrowLeft:"left",ArrowRight:"right",Backspace:"backspace",Tab:"tab"," ":"spc"})[event.key]
             || (/^[a-z0-9]$/i.test(event.key) && event.key.toLowerCase());
-        if (key) { event.preventDefault(); send("sendkey " + key); }
+        if (!key || !active) return;
+        event.preventDefault();
+        input("send-key", {keys: [{type: "qcode", data: key}]});
     };
     while (active) {
-        await send("screendump /tmp/new.png -f png");
-        await new Promise(resolve => setTimeout(resolve, 1500));
+        await new Promise(resolve => {
+            const timer = setTimeout(resolve, performance.now() < inputUntil ? 80 : 1300);
+            wakeDisplay = () => {
+                clearTimeout(timer);
+                resolve();
+            };
+        });
+        wakeDisplay = undefined;
+        if (!active) break;
+        try {
+            await command("screendump", {filename: "/tmp/new.png", format: "png"});
+        } catch (error) {
+            if (!active) break;
+            throw error;
+        }
         const frame = await run("if test -s /tmp/new.png; then mv /tmp/new.png /tmp/frame.png; base64 -w0 /tmp/frame.png; fi");
         if (!frame.stdout || !active) continue;
         const image = new Image();
         image.src = "data:image/png;base64," + frame.stdout;
         try { await image.decode(); } catch { continue; }
-        canvas.width = image.width;
-        canvas.height = image.height;
+        if (canvas.width !== image.width || canvas.height !== image.height) {
+            canvas.width = image.width;
+            canvas.height = image.height;
+        }
         canvas.getContext("2d").drawImage(image,0,0);
         status.textContent = image.width === 640 && image.height === 480
             ? "Display connected · Waiting for firmware"
             : "Live display · Click the screen to use the keyboard";
     }
-    await run("sync");
+
 }
 document.querySelector("#start").onclick = () => navigator.locks.request(
     "windows11-arm64", {ifAvailable:true}, async lock => {
