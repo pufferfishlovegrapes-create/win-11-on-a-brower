@@ -25,3 +25,21 @@ Keep port 8080 private. The gateway checks browser origins but has no user authe
 Chromium testing confirmed the Wisp handshake, Debian default route and emulated PCI Ethernet controller. A Debian HTTPS probe failed with a Wisp network error. Windows internet access remains unverified.
 
 Look for ARM64 UART in the browser console while booting. Firmware exceptions also appear in the page log. The TianoCore logo indicates firmware execution only. Windows Setup and desktop operation remain unconfirmed.
+
+## ARM64 installer timing test
+
+If the default boot reports a synchronous exception at 0x13F639A48, reload the launcher, choose your ARM64 ISO, check **Experimental installer timing**, then click **Boot machine**. Focus the canvas and press Space once at the DVD prompt. This mode changes the guest clock for the entire session (`-icount shift=9,align=off,sleep=off`) and holds the first Space for 500 guest milliseconds. It may affect timer-sensitive software. Its reliability is unknown.
+
+One instrumented headless Chromium run used those settings with HTTP range reads of Microsoft ARM64 installation media and periodic QEMU CPU samples. Times include booting Unkernel and vary with hardware and media access.
+
+| Elapsed | Observation |
+| --- | --- |
+| 3 min 7 s | Sent Space at the DVD prompt |
+| 11 min 54 s | Guest ISO read counter reached 609.84 MiB |
+| About 30 min | CPU execution sampled in the fffff800 address range |
+| About 43 min 35 s | Browser canvas updates resumed with a loading spinner |
+| 62 min | Test time limit reached with spinner still moving |
+
+The test ended before a language selector, Setup window or desktop appeared. The spinner alone cannot establish whether installation will finish. The checkbox was tested separately by checking the generated QEMU arguments.
+
+![Last browser frame showing the firmware logo and loading spinner](installer-boot.svg)
