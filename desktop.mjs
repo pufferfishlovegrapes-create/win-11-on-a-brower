@@ -80,7 +80,7 @@ async function boot() {
     }
     const vm = await createKernel({
         kernel: "/kernel.wasm", distro: readOnlyDisk(debian), disks,
-        memoryMiB: 1536, cpus: 1, log: console.log
+        shm: true, memoryMiB: 1536, cpus: 1, log: console.log
     });
     try {
         await displayMachine(vm, iso, tools);
@@ -95,7 +95,6 @@ async function boot() {
 }
 
 async function displayMachine(vm, iso, tools) {
-    const run = cmd => vm.exec("bash", ["-ec", cmd], {user:"root"});
     const unpack = await vm.exec("tar", ["xf", "-", "-C", "/tmp"], {
         user:"root", input:new Uint8Array(await tools.arrayBuffer())
     });
@@ -157,13 +156,12 @@ async function displayMachine(vm, iso, tools) {
     })).catch(disconnect);
     proc.ended.then(() => disconnect(Error("QEMU stopped")));
     await command("qmp_capabilities");
-    // Refresh promptly after input while leaving CPU time for boot when idle.
-    let wakeDisplay;
-    let inputUntil = 0;
+    let nextFrame = 0;
+    let unchanged = 0;
     function input(name, args) {
         if (!active) return;
-        inputUntil = performance.now() + 2000;
-        wakeDisplay?.();
+        nextFrame = 0;
+        unchanged = 0;
         return command(name, args).catch(error => { output.textContent = error.message; });
     }
     canvas.focus();
@@ -208,32 +206,53 @@ async function displayMachine(vm, iso, tools) {
         event.preventDefault();
         input("send-key", {keys: [{type: "qcode", data: key}]});
     };
+    const context = canvas.getContext("2d");
+    let image;
     while (active) {
-        await new Promise(resolve => {
-            const timer = setTimeout(resolve, performance.now() < inputUntil ? 80 : 1300);
-            wakeDisplay = () => {
-                clearTimeout(timer);
-                resolve();
-            };
-        });
-        wakeDisplay = undefined;
-        if (!active) break;
+        const now = await new Promise(requestAnimationFrame);
+        if (now < nextFrame || document.hidden || !active) continue;
+        // Keep only one capture in flight. Back off on static screens so
+        // firmware and Setup get CPU time even on the single-CPU kernel.
+        const interval = unchanged >= 4 ? 450 : 20;
+        nextFrame = now - nextFrame > interval ? now + interval : nextFrame + interval;
         try {
-            await command("screendump", {filename: "/tmp/new.png", format: "png"});
+            await command("screendump", {filename: "/dev/shm/display.ppm", format: "ppm"});
         } catch (error) {
             if (!active) break;
             throw error;
         }
-        const frame = await run("if test -s /tmp/new.png; then mv /tmp/new.png /tmp/frame.png; base64 -w0 /tmp/frame.png; fi");
-        if (!frame.stdout || !active) continue;
-        const image = new Image();
-        image.src = "data:image/png;base64," + frame.stdout;
-        try { await image.decode(); } catch { continue; }
-        if (canvas.width !== image.width || canvas.height !== image.height) {
-            canvas.width = image.width;
-            canvas.height = image.height;
+        const file = await vm.shm.open("display.ppm");
+        let bytes;
+        try {
+            bytes = await file.read();
+        } finally {
+            await file.close();
         }
-        canvas.getContext("2d").drawImage(image,0,0);
+        const header = /^P6\s+(\d+)\s+(\d+)\s+255\s/.exec(new TextDecoder().decode(bytes.subarray(0, 64)));
+        if (!header) throw Error("Invalid QEMU frame header");
+        const width = Number(header[1]), height = Number(header[2]);
+        const offset = header[0].length;
+        if (bytes.length !== offset + width * height * 3) throw Error("Incomplete QEMU frame");
+        let changed = !image || image.width !== width || image.height !== height;
+        if (changed) {
+            canvas.width = width;
+            canvas.height = height;
+            image = context.createImageData(width, height);
+            image.data.fill(255);
+        }
+        for (let i = offset, j = 0; i < bytes.length; i += 3, j += 4) {
+            changed ||= image.data[j] !== bytes[i] || image.data[j+1] !== bytes[i+1] || image.data[j+2] !== bytes[i+2];
+            image.data[j] = bytes[i];
+            image.data[j + 1] = bytes[i + 1];
+            image.data[j + 2] = bytes[i + 2];
+        }
+        if (!changed) {
+            unchanged++;
+            continue;
+        }
+        unchanged = 0;
+        nextFrame = Math.min(nextFrame, now + 20);
+        context.putImageData(image, 0, 0);
         status.textContent = image.width === 640 && image.height === 480
             ? "Display connected · Waiting for firmware"
             : "Live display · Click the screen to use the keyboard";
