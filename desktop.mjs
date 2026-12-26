@@ -6,13 +6,35 @@ const output = document.querySelector("pre");
 const blank = gib => new CowDisk(new SparseBase(gib * 1024 ** 3, new Map()));
 export function readOnlyDisk(file, progress) {
     let total = 0;
+    let previousEnd = -1;
+    let cacheStart = 0;
+    let cache = new Uint8Array();
+    async function readBytes(offset, length) {
+        const end = offset + length;
+        if (offset < 0 || end > file.size) throw Error("Read outside media");
+        const sequential = offset === previousEnd;
+        previousEnd = end;
+        if (offset >= cacheStart && end <= cacheStart + cache.length) {
+            return cache.subarray(offset - cacheStart, end - cacheStart);
+        }
+        // QEMU streams the installer in 128 KiB requests. Keep random
+        // firmware probes and Debian root filesystem reads exact-sized.
+        const stream = progress && sequential && length >= 65536 && length <= 2097152;
+        const limit = stream ? Math.min(file.size, offset + 2097152) : end;
+        const bytes = new Uint8Array(await file.slice(offset, limit).arrayBuffer());
+        if (bytes.length !== limit - offset) throw Error("Incomplete media read");
+        if (stream) {
+            cacheStart = offset;
+            cache = bytes;
+        }
+        return bytes.subarray(0, length);
+    }
     return {
         size: file.size, readOnly: true,
         async read(offset, views) {
             const length = views.reduce((sum, view) => sum + view.byteLength, 0);
             try {
-                const bytes = new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
-                if (bytes.length !== length) throw Error("Incomplete media read");
+                const bytes = await readBytes(offset, length);
                 let cursor = 0;
                 for (const view of views) {
                     view.set(bytes.subarray(cursor, cursor + view.byteLength));
