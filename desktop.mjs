@@ -81,10 +81,18 @@ export async function systemDisk(name = "windows11-arm64") {
     if (!disk.persistent) throw Error("Browser storage unavailable. Enable IndexedDB and reload.");
     return disk;
 }
+const timing = document.createElement("input");
+timing.type = "checkbox";
+const timingLabel = document.createElement("label");
+timingLabel.append(timing, " Experimental installer timing (try after an ARM64 firmware exception)");
+document.querySelector("#start").before(timingLabel);
+
 async function boot() {
+
     const iso = document.querySelector("#media").files[0];
     if (iso && (!iso.size || iso.size % 2048)) throw Error("Select an intact ARM64 ISO");
     document.querySelector("#start").disabled = true;
+    timing.disabled = true;
     status.textContent = "Loading Debian and QEMU…";
     const [debian, tools] = await Promise.all([load("/debian.erofs"), load("/tools.tar")]);
     const disks = [blank(4), await systemDisk()];
@@ -127,12 +135,15 @@ async function displayMachine(vm, iso, tools) {
     if (unpack.exitCode) throw Error(unpack.stderr);
     status.textContent = "Starting ARM64 UEFI…";
     const media = iso ? "-drive if=none,id=cd,format=raw,readonly=on,media=cdrom,file=/dev/wdd -device usb-bot,id=optical -device scsi-cd,bus=optical.0,drive=cd,bootindex=1" : "";
+    // A fixed virtual clock also changes guest timers. Keep it opt-in.
+    const clock = timing.checked ? "-icount shift=9,align=off,sleep=off" : "";
+    let bootSpace = timing.checked && !!iso;
     const proc = await vm.spawn("bash", ["-ec", `
         cd /tmp
         export LD_LIBRARY_PATH=/tmp/usr/lib/aarch64-linux-gnu
         test "$(cat /sys/block/wdb/size)" = 8388608
         test "$(cat /sys/block/wdc/size)" = 167772160
-        exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg,thread=single \\
+        exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg,thread=single ${clock} \\
             -object memory-backend-file,id=ram,size=4G,mem-path=/dev/wdb,share=on \\
             -smp 2 -m 4G -nodefaults -display none -L usr/share/seabios -device ramfb -qmp stdio -chardev ringbuf,id=uart,size=65536 -serial chardev:uart \\
             -bios usr/share/qemu-efi-aarch64/QEMU_EFI.fd -device qemu-xhci -device usb-kbd -device usb-tablet \\
@@ -272,7 +283,12 @@ async function displayMachine(vm, iso, tools) {
         if (!key || !active) return;
         event.preventDefault();
         if (event.repeat && key === "spc") return;
-        input("send-key", {keys: [{type: "qcode", data: key}]});
+        const args = {keys: [{type: "qcode", data: key}]};
+        if (bootSpace && key === "spc") {
+            args["hold-time"] = 500;
+            bootSpace = false;
+        }
+        input("send-key", args);
     };
     const context = canvas.getContext("2d");
     let image;
