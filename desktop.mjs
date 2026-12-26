@@ -78,9 +78,19 @@ async function boot() {
         status.after(progress);
         disks.push(readOnlyDisk(iso, progress));
     }
+    const relay = new URL("/wisp/", location.href);
+    relay.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const network = document.createElement("p");
+    network.textContent = "Wisp · Waiting for guest traffic";
+    status.after(network);
     const vm = await createKernel({
+        net: {kind: "net", backend: {kind: "wisp", servers: [relay.href]}},
         kernel: "/kernel.wasm", distro: readOnlyDisk(debian), disks,
-        shm: true, memoryMiB: 1536, cpus: 1, log: console.log
+        shm: true, memoryMiB: 1536, cpus: 1,
+        log(message) {
+            console.log(message);
+            if (message.includes("[net] wisp")) network.textContent = message;
+        }
     });
     try {
         await displayMachine(vm, iso, tools);
@@ -108,8 +118,9 @@ async function displayMachine(vm, iso, tools) {
         test "$(cat /sys/block/wdc/size)" = 167772160
         exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg \\
             -object memory-backend-file,id=ram,size=4G,mem-path=/dev/wdb,share=on \\
-            -smp 2 -m 4G -nodefaults -display none -L usr/share/seabios -device ramfb -qmp stdio \\
+            -smp 2 -m 4G -nodefaults -display none -L usr/share/seabios -device ramfb -qmp stdio -chardev ringbuf,id=uart,size=65536 -serial chardev:uart \\
             -bios usr/share/qemu-efi-aarch64/QEMU_EFI.fd -device qemu-xhci -device usb-kbd -device usb-tablet \\
+            -netdev user,id=internet -device e1000e,netdev=internet,romfile= \\
             -drive if=none,id=system,file=/dev/wdc,format=raw -device nvme,drive=system,serial=WIN11,bootindex=2 ${media}
     `], {user:"root",pty:false});
     let active = true;
@@ -156,6 +167,29 @@ async function displayMachine(vm, iso, tools) {
     })).catch(disconnect);
     proc.ended.then(() => disconnect(Error("QEMU stopped")));
     await command("qmp_capabilities");
+    const adapters = await command("query-pci");
+    console.log("QEMU network adapters", adapters.flatMap(bus =>
+        bus.devices.filter(device => device.class_info.class === 0x0200)));
+    // Read the PL011 console independently of framebuffer updates.
+    let serialTail = "";
+    async function readFirmware() {
+        if (!active) return;
+        try {
+            const data = await command("ringbuf-read", {device:"uart", size:65536, format:"base64"});
+            if (data) {
+                const text = atob(data).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+                console.debug("ARM64 UART", text);
+                serialTail = (serialTail + text).slice(-4096);
+                if (/Synchronous Exception|ASSERT_FAILED|Fatal Exception/i.test(serialTail)) {
+                    output.textContent = serialTail;
+                }
+            }
+            if (active) setTimeout(readFirmware, 3000);
+        } catch (error) {
+            console.warn("Firmware log unavailable", error);
+        }
+    }
+    readFirmware();
     let nextFrame = 0;
     let unchanged = 0;
     function input(name, args) {
