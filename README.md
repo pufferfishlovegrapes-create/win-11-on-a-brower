@@ -1,6 +1,6 @@
 # Windows 11 ARM64 on Unkernel
 
-The nested ARM64 machine reaches the EDK II shell in Chromium. Windows Setup is unverified. The display polls PNG frames every 1.5 seconds plus processing time. Keyboard support covers letters, digits, arrows, Tab, Escape, Space, Backspace and Enter. Mouse input and TPM are pending.
+The nested ARM64 machine reaches the EDK II shell in Chromium. Windows Setup is unverified. The display reads raw QEMU frames through Unkernel shared memory. Capture targets 20 ms between requests during changes and backs off on static screens. Achieved rates depend on emulation speed. Keyboard support covers letters, digits, arrows, Tab, Escape, Space, Backspace and Enter. USB tablet input is wired up. Windows pointer behavior is unverified and TPM is pending.
 
 ![Chromium canvas showing UEFI and NVMe](uefi.svg)
 
