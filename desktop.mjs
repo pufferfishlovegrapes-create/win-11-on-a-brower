@@ -9,6 +9,7 @@ export function readOnlyDisk(file, progress) {
     let previousEnd = -1;
     let cacheStart = 0;
     let cache = new Uint8Array();
+    let pending;
     async function readBytes(offset, length) {
         const end = offset + length;
         if (offset < 0 || end > file.size) throw Error("Read outside media");
@@ -21,13 +22,28 @@ export function readOnlyDisk(file, progress) {
         // firmware probes and Debian root filesystem reads exact-sized.
         const stream = progress && sequential && length >= 65536 && length <= 2097152;
         const limit = stream ? Math.min(file.size, offset + 2097152) : end;
-        const bytes = new Uint8Array(await file.slice(offset, limit).arrayBuffer());
-        if (bytes.length !== limit - offset) throw Error("Incomplete media read");
-        if (stream) {
-            cacheStart = offset;
-            cache = bytes;
+        // QEMU can submit a second request before the first slice resolves.
+        if (pending && offset >= pending.start && end <= pending.end) {
+            const request = pending;
+            const data = await request.data;
+            return data.subarray(offset - request.start, end - request.start);
         }
-        return bytes.subarray(0, length);
+        const data = file.slice(offset, limit).arrayBuffer().then(buffer => {
+            if (buffer.byteLength !== limit - offset) throw Error("Incomplete media read");
+            return new Uint8Array(buffer);
+        });
+        const request = {start: offset, end: limit, data};
+        if (stream) pending = request;
+        try {
+            const bytes = await data;
+            if (pending === request) {
+                cacheStart = offset;
+                cache = bytes;
+            }
+            return bytes.subarray(0, length);
+        } finally {
+            if (pending === request) pending = undefined;
+        }
     }
     return {
         size: file.size, readOnly: true,
