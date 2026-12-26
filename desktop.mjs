@@ -116,7 +116,7 @@ async function displayMachine(vm, iso, tools) {
         export LD_LIBRARY_PATH=/tmp/usr/lib/aarch64-linux-gnu
         test "$(cat /sys/block/wdb/size)" = 8388608
         test "$(cat /sys/block/wdc/size)" = 167772160
-        exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg \\
+        exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg,thread=single \\
             -object memory-backend-file,id=ram,size=4G,mem-path=/dev/wdb,share=on \\
             -smp 2 -m 4G -nodefaults -display none -L usr/share/seabios -device ramfb -qmp stdio -chardev ringbuf,id=uart,size=65536 -serial chardev:uart \\
             -bios usr/share/qemu-efi-aarch64/QEMU_EFI.fd -device qemu-xhci -device usb-kbd -device usb-tablet \\
@@ -255,6 +255,7 @@ async function displayMachine(vm, iso, tools) {
             || (/^[a-z0-9]$/i.test(event.key) && event.key.toLowerCase());
         if (!key || !active) return;
         event.preventDefault();
+        if (event.repeat && key === "spc") return;
         input("send-key", {keys: [{type: "qcode", data: key}]});
     };
     const context = canvas.getContext("2d");
