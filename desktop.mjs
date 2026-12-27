@@ -1,9 +1,41 @@
-import {createKernel, openDataDisk, CowDisk, SparseBase} from "/dist/web.mjs";
+import {createKernel, openDataDisk, CowDisk, ZeroBase, isZeroBlock} from "/dist/web.mjs";
 
 const canvas = document.querySelector("canvas");
 const status = document.querySelector("#status");
 const output = document.querySelector("pre");
-const blank = gib => new CowDisk(new SparseBase(gib * 1024 ** 3, new Map()));
+// Linux writes QEMU RAM back as ordinary data, including whole zero pages.
+// On this temporary disk only, a zero page can return to the implicit base.
+export class RamDisk extends CowDisk {
+    constructor() {
+        super(new ZeroBase(4 * 1024 ** 3));
+        this.zeroBytes = 0;
+    }
+    write(offset, views) {
+        if (offset % 4096 || views.some(view => view.length % 4096)) {
+            return super.write(offset, views);
+        }
+        // ZeroBase has no asynchronous store. Keep each synchronous run together.
+        for (const view of views) {
+            let start = 0;
+            while (start < view.length) {
+                const zero = isZeroBlock(view.subarray(start, start + 4096));
+                let end = start + 4096;
+                while (end < view.length && isZeroBlock(view.subarray(end, end + 4096)) === zero) {
+                    end += 4096;
+                }
+                if (zero) {
+                    super.writeZeroes(offset + start, end - start);
+                    this.zeroBytes += end - start;
+                } else {
+                    super.write(offset + start, [view.subarray(start, end)]);
+                }
+                start = end;
+            }
+            offset += view.length;
+        }
+    }
+}
+
 export function readOnlyDisk(file, progress) {
     let total = 0;
     let previousEnd = -1;
@@ -81,10 +113,12 @@ export async function systemDisk(name = "windows11-arm64") {
     if (!disk.persistent) throw Error("Browser storage unavailable. Enable IndexedDB and reload.");
     return disk;
 }
-const timing = document.createElement("input");
-timing.type = "checkbox";
+const timing = document.createElement("select");
+timing.add(new Option("Standard", "standard"));
+timing.add(new Option("Experimental · 64 ns per instruction", "64"));
+timing.add(new Option("Experimental · 512 ns per instruction", "512"));
 const timingLabel = document.createElement("label");
-timingLabel.append(timing, " Experimental installer timing (try after an ARM64 firmware exception)");
+timingLabel.append("Installer clock ", timing);
 document.querySelector("#start").before(timingLabel);
 
 async function boot() {
@@ -95,7 +129,7 @@ async function boot() {
     timing.disabled = true;
     status.textContent = "Loading Debian and QEMU…";
     const [debian, tools] = await Promise.all([load("/debian.erofs"), load("/tools.tar")]);
-    const disks = [blank(4), await systemDisk()];
+    const disks = [new RamDisk(), await systemDisk()];
     if (iso) {
         const progress = document.createElement("p");
         progress.textContent = "Waiting for the first ISO read…";
@@ -117,7 +151,7 @@ async function boot() {
         }
     });
     try {
-        await displayMachine(vm, iso, tools);
+        await displayMachine(vm, iso, tools, disks[0]);
     } finally {
         try {
             await vm.exec("sync", [], {user: "root"});
@@ -130,7 +164,7 @@ async function boot() {
 
 // Trace only while the panel is open. The RAM backing disk belongs to Debian,
 // so its traffic cannot be inferred from QEMU's CD and NVMe counters.
-function bootTrace(vm, command, running) {
+function bootTrace(vm, command, running, ram) {
     const panel = document.createElement("details");
     const label = document.createElement("summary");
     label.textContent = "Boot diagnostics · Open to sample every 30 seconds";
@@ -139,7 +173,7 @@ function bootTrace(vm, command, running) {
     save.textContent = "Save local trace";
     save.disabled = true;
     panel.append(label, log, save);
-    document.querySelector("#metrics").after(panel);
+    (document.querySelector("#metrics") ?? canvas).after(panel);
     const samples = [];
     let timer, busy = false;
     const start = performance.now();
@@ -173,6 +207,7 @@ function bootTrace(vm, command, running) {
             }
             const row = {
                 seconds:Math.round((performance.now()-start)/1000), cpus, disks,
+                ramPageBytes:ram.mem.size * 4096, zeroBytes:ram.zeroBytes,
                 availableKiB:Number(available[1]), majorFaults:Number(faults[1]),
                 ramReadBytes:Number(fields[2])*512, ramWrittenBytes:Number(fields[6])*512
             };
@@ -181,15 +216,17 @@ function bootTrace(vm, command, running) {
             if (samples.length > 720) samples.shift();
             save.disabled = false;
             const mib = bytes => (bytes / 1048576).toFixed(1);
+            const size = bytes => bytes < 104858 ? bytes + " B" : mib(bytes) + " MiB";
             const lines = [
                 `QEMU +${row.seconds}s · CPU program counters ${cpus.join(" / ")}`,
                 `Debian available memory ${mib(row.availableKiB*1024)} MiB`,
+                `RAM backing pages ${mib(row.ramPageBytes)} MiB · Zero writes ${mib(row.zeroBytes)} MiB total`,
                 ...Object.entries(disks).map(([name,d]) =>
-                    `${name} total · ${mib(d.readBytes)} MiB read · ${mib(d.writtenBytes)} MiB written`)
+                    `${name} total · ${size(d.readBytes)} read · ${size(d.writtenBytes)} written`)
             ];
             if (prev) lines.push(
                 `Last ${row.seconds-prev.seconds}s · ${row.majorFaults-prev.majorFaults} Linux major faults`,
-                `RAM backing · ${mib(row.ramReadBytes-prev.ramReadBytes)} MiB read · ${mib(row.ramWrittenBytes-prev.ramWrittenBytes)} MiB written`
+                `RAM backing · ${size(row.ramReadBytes-prev.ramReadBytes)} read · ${size(row.ramWrittenBytes-prev.ramWrittenBytes)} written`
             );
             log.textContent = lines.join("\n");
         } catch (error) {
@@ -201,11 +238,14 @@ function bootTrace(vm, command, running) {
     }
     panel.ontoggle = () => {
         clearTimeout(timer);
-        if (panel.open) sample();
+        if (panel.open) {
+            canvas.focus({preventScroll:true});
+            sample();
+        }
     };
 }
 
-async function displayMachine(vm, iso, tools) {
+async function displayMachine(vm, iso, tools, ram) {
     const unpack = await vm.exec("tar", ["xf", "-", "-C", "/tmp"], {
         user:"root", input:new Uint8Array(await tools.arrayBuffer())
     });
@@ -213,8 +253,10 @@ async function displayMachine(vm, iso, tools) {
     status.textContent = "Starting ARM64 UEFI…";
     const media = iso ? "-drive if=none,id=cd,format=raw,readonly=on,media=cdrom,file=/dev/wdd -device usb-bot,id=optical -device scsi-cd,bus=optical.0,drive=cd,bootindex=1" : "";
     // A fixed virtual clock also changes guest timers. Keep it opt-in.
-    const clock = timing.checked ? "-icount shift=9,align=off,sleep=off" : "";
-    let bootSpace = timing.checked && !!iso;
+    const slowCapture = timing.value === "64";
+    const clock = slowCapture ? "-icount shift=6,align=off,sleep=off"
+        : timing.value === "512" ? "-icount shift=9,align=off,sleep=off" : "";
+    let bootSpace = timing.value === "512" && !!iso;
     const proc = await vm.spawn("bash", ["-ec", `
         cd /tmp
         export LD_LIBRARY_PATH=/tmp/usr/lib/aarch64-linux-gnu
@@ -271,7 +313,7 @@ async function displayMachine(vm, iso, tools) {
     })).catch(disconnect);
     proc.ended.then(() => disconnect(Error("QEMU stopped")));
     await command("qmp_capabilities");
-    bootTrace(vm, command, () => active);
+    bootTrace(vm, command, () => active, ram);
     const adapters = await command("query-pci");
     console.log("QEMU network adapters", adapters.flatMap(bus =>
         bus.devices.filter(device => device.class_info.class === 0x0200)));
@@ -312,6 +354,7 @@ async function displayMachine(vm, iso, tools) {
         }
     }
     readFirmware();
+    const displayStart = performance.now();
     let nextFrame = 0;
     let unchanged = 0;
     function input(name, args) {
@@ -391,7 +434,8 @@ async function displayMachine(vm, iso, tools) {
         if (now < nextFrame || document.hidden || !active) continue;
         // Keep only one capture in flight. Back off on static screens so
         // firmware and Setup get CPU time even on the single-CPU kernel.
-        const interval = unchanged >= 4 ? 450 : 20;
+        const interval = slowCapture ? (now - displayStart > 300000 ? 1500 : 200)
+            : unchanged >= 4 ? 450 : 20;
         nextFrame = now - nextFrame > interval ? now + interval : nextFrame + interval;
         try {
             await command("screendump", {filename: "/dev/shm/display.ppm", format: "ppm"});
