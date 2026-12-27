@@ -1,7 +1,35 @@
-<!doctype html><meta charset=utf-8><title>ARM64 • Unkernel</title>
-<style>body{background:#10151c;color:#edf3ff;font:16px system-ui;margin:3vw}button,input{padding:10px}canvas{display:block;max-width:100%;margin-top:1em;background:black}pre{white-space:pre-wrap}</style>
-<h1>Windows 11 ARM64</h1>
-<p>Choose a local ARM64 ISO for Setup or leave it empty to test firmware. The 80 GiB virtual disk saves changes in this browser. Shut down before closing the tab. Clearing site data deletes the disk.</p><p id=storage role=alert></p>
-<input type=file accept=".iso" id=media><button id=start>Boot machine</button>
-<p id=status>Ready</p><canvas tabindex=0></canvas><pre></pre>
-<script type=module src="/desktop.mjs"></script>
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Windows 11 ARM64 · Unkernel</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0d121a;color:#e9eff7;font:15px/1.5 system-ui;margin:24px auto;padding:0 3%;max-width:1250px}
+h1{font-size:24px;margin:0}
+p{margin:8px 0;color:#b6c4d5}
+button,input{font:inherit;accent-color:#63bcff}
+button{padding:7px 14px;border-radius:7px;background:#202e41;border:1px solid #425571;color:inherit;cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+#start{background:#84ceff;color:#071626;border-color:transparent;font-weight:600}
+.controls,header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:15px 0}
+header{justify-content:space-between}
+input[type=file]{max-width:100%}
+#screen{display:grid;place-items:center;background:black;overflow:hidden;border-radius:8px;min-height:220px}
+canvas{display:block;width:min(100%,calc(78vh * var(--aspect, 1.33333)));height:auto;touch-action:none}
+canvas:focus{outline:none}
+#screen:fullscreen{border-radius:0}
+#screen:fullscreen canvas{width:min(100vw,calc(100vh * var(--aspect, 1.33333)))}
+#metrics{font-variant-numeric:tabular-nums;color:#91d4ff}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<header><h1>Windows 11 ARM64</h1><button id="expand" disabled>Full screen</button></header>
+<p>Choose a local ARM64 ISO for Setup or leave it empty to test firmware. The 80 GiB disk is saved in this browser. Shut down before closing the tab. Clearing site data deletes the disk.</p>
+<p id="storage" role="alert"></p>
+<div class="controls"><input type="file" accept=".iso" id="media" aria-label="Windows ARM64 ISO"><button id="start">Boot machine</button></div>
+<p id="status">Ready</p>
+<div id="screen"><canvas tabindex="0" aria-label="ARM64 guest display"></canvas></div>
+<p id="metrics">Waiting for the first guest frame</p>
+<pre></pre>
+<script type="module" src="/desktop.mjs"></script>
+</html>
