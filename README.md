@@ -43,3 +43,11 @@ One instrumented headless Chromium run used those settings with HTTP range reads
 The test ended before a language selector, Setup window or desktop appeared. The spinner alone cannot establish whether installation will finish. The checkbox was tested separately by checking the generated QEMU arguments.
 
 ![Last browser frame showing the firmware logo and loading spinner](installer-boot.svg)
+
+## Display and extended boot test
+
+Click **Full screen** after QEMU starts. Press Escape to leave fullscreen. The canvas scales to fit the screen while preserving guest coordinates and aspect ratio. This does not change the guest display resolution. The capture counter counts complete QEMU framebuffer reads. The visible change counter counts frames with changed pixels. Capture pauses on hidden tabs.
+
+A separate Chromium firmware test verified that the 800 × 600 image occupied 960 × 720 in a 1280 × 720 viewport and 600 × 450 in a 600 × 900 viewport. Keyboard focus stayed on the canvas.
+
+An extended instrumented Windows ISO run using experimental timing reached 10,475 seconds of elapsed time with 50,499 changed canvas frames at the last sample. Both virtual CPUs were sampled executing in the Windows kernel address range. The displayed image remained the firmware logo with a moving spinner. At approximately 27 and 171 minutes, QMP reported identical disk totals of 5,632 bytes read and 512 bytes written on the system disk and 642,406,400 bytes read on the CD. Windows PE can work from RAM, so these counters alone cannot identify a stall. Graphical Setup, desktop and Windows input remain unverified. A useful next test is a Windows PE boot trace that identifies the last completed driver initialization.
