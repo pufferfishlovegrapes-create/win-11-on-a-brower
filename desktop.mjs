@@ -128,6 +128,83 @@ async function boot() {
     }
 }
 
+// Trace only while the panel is open. The RAM backing disk belongs to Debian,
+// so its traffic cannot be inferred from QEMU's CD and NVMe counters.
+function bootTrace(vm, command, running) {
+    const panel = document.createElement("details");
+    const label = document.createElement("summary");
+    label.textContent = "Boot diagnostics · Open to sample every 30 seconds";
+    const log = document.createElement("pre");
+    const save = document.createElement("button");
+    save.textContent = "Save local trace";
+    save.disabled = true;
+    panel.append(label, log, save);
+    document.querySelector("#metrics").after(panel);
+    const samples = [];
+    let timer, busy = false;
+    const start = performance.now();
+    save.onclick = () => {
+        const link = document.createElement("a");
+        link.download = "arm64-boot.json";
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(samples, null, 2)], {type:"application/json"}));
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    };
+    async function sample() {
+        if (busy || !running() || !panel.open) return;
+        busy = true;
+        try {
+            const stats = await command("query-blockstats");
+            const disks = Object.fromEntries(stats.filter(d => d.device).map(d =>
+                [d.device, {readBytes:d.stats.rd_bytes, writtenBytes:d.stats.wr_bytes}]));
+            const cpus = [];
+            for (const cpu of await command("query-cpus-fast")) {
+                const registers = await command("human-monitor-command", {
+                    "command-line":"info registers", "cpu-index":cpu["cpu-index"]
+                });
+                cpus.push(registers.match(/\bPC=([a-f0-9]+)/i)?.[1] ?? "unavailable");
+            }
+            const result = await vm.exec("cat", ["/proc/meminfo", "/proc/vmstat", "/sys/block/wdb/stat"], {user:"root"});
+            const fields = result.stdout.trim().split("\n").pop().trim().split(/\s+/);
+            const available = result.stdout.match(/^MemAvailable:\s+(\d+)/m);
+            const faults = result.stdout.match(/^pgmajfault\s+(\d+)/m);
+            if (result.exitCode || !available || !faults || fields.length < 7) {
+                throw Error(result.stderr || "Missing Linux memory counters");
+            }
+            const row = {
+                seconds:Math.round((performance.now()-start)/1000), cpus, disks,
+                availableKiB:Number(available[1]), majorFaults:Number(faults[1]),
+                ramReadBytes:Number(fields[2])*512, ramWrittenBytes:Number(fields[6])*512
+            };
+            const prev = samples.at(-1);
+            samples.push(row);
+            if (samples.length > 720) samples.shift();
+            save.disabled = false;
+            const mib = bytes => (bytes / 1048576).toFixed(1);
+            const lines = [
+                `QEMU +${row.seconds}s · CPU program counters ${cpus.join(" / ")}`,
+                `Debian available memory ${mib(row.availableKiB*1024)} MiB`,
+                ...Object.entries(disks).map(([name,d]) =>
+                    `${name} total · ${mib(d.readBytes)} MiB read · ${mib(d.writtenBytes)} MiB written`)
+            ];
+            if (prev) lines.push(
+                `Last ${row.seconds-prev.seconds}s · ${row.majorFaults-prev.majorFaults} Linux major faults`,
+                `RAM backing · ${mib(row.ramReadBytes-prev.ramReadBytes)} MiB read · ${mib(row.ramWrittenBytes-prev.ramWrittenBytes)} MiB written`
+            );
+            log.textContent = lines.join("\n");
+        } catch (error) {
+            log.textContent = "Boot diagnostics unavailable · " + error.message;
+        } finally {
+            busy = false;
+            if (panel.open && running()) timer = setTimeout(sample, 30000);
+        }
+    }
+    panel.ontoggle = () => {
+        clearTimeout(timer);
+        if (panel.open) sample();
+    };
+}
+
 async function displayMachine(vm, iso, tools) {
     const unpack = await vm.exec("tar", ["xf", "-", "-C", "/tmp"], {
         user:"root", input:new Uint8Array(await tools.arrayBuffer())
@@ -194,6 +271,7 @@ async function displayMachine(vm, iso, tools) {
     })).catch(disconnect);
     proc.ended.then(() => disconnect(Error("QEMU stopped")));
     await command("qmp_capabilities");
+    bootTrace(vm, command, () => active);
     const adapters = await command("query-pci");
     console.log("QEMU network adapters", adapters.flatMap(bus =>
         bus.devices.filter(device => device.class_info.class === 0x0200)));
