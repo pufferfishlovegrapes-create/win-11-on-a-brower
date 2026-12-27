@@ -242,6 +242,21 @@ async function displayMachine(vm, iso, tools) {
         unchanged = 0;
         return command(name, args).catch(error => { output.textContent = error.message; });
     }
+    const expand = document.querySelector("#expand");
+    const metrics = document.querySelector("#metrics");
+    const screen = canvas.parentElement;
+    if (expand && document.fullscreenEnabled) {
+        expand.disabled = false;
+        expand.onclick = async () => {
+            try {
+                await screen.requestFullscreen();
+                canvas.focus({preventScroll:true});
+            } catch (error) {
+                output.textContent = error.message;
+            }
+        };
+        document.addEventListener("fullscreenchange", () => canvas.focus({preventScroll:true}));
+    }
     canvas.focus();
     function pointer(event, button) {
         const rect = canvas.getBoundingClientRect();
@@ -292,6 +307,7 @@ async function displayMachine(vm, iso, tools) {
     };
     const context = canvas.getContext("2d");
     let image;
+    let captures = 0, updates = 0, lastChange = 0, reported = -Infinity;
     while (active) {
         const now = await new Promise(requestAnimationFrame);
         if (now < nextFrame || document.hidden || !active) continue;
@@ -319,6 +335,7 @@ async function displayMachine(vm, iso, tools) {
         if (bytes.length !== offset + width * height * 3) throw Error("Incomplete QEMU frame");
         let changed = !image || image.width !== width || image.height !== height;
         if (changed) {
+            canvas.style.setProperty("--aspect", String(width / height));
             canvas.width = width;
             canvas.height = height;
             image = context.createImageData(width, height);
@@ -329,6 +346,17 @@ async function displayMachine(vm, iso, tools) {
             image.data[j] = bytes[i];
             image.data[j + 1] = bytes[i + 1];
             image.data[j + 2] = bytes[i + 2];
+        }
+        captures++;
+        const captured = performance.now();
+        if (changed) {
+            updates++;
+            lastChange = captured;
+        }
+        if (metrics && captured - reported >= 1000) {
+            reported = captured;
+            const age = Math.floor((captured - lastChange) / 1000);
+            metrics.textContent = `${width} × ${height} · ${captures} captures · ${updates} visible changes · Last change ${age}s ago`;
         }
         if (!changed) {
             unchanged++;
