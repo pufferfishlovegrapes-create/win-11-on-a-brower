@@ -43,7 +43,9 @@ Restart the launcher after updating so the UEFI tools include the ARM64 reader. 
 
 The on-screen timer measures a key or left button press to the next changed canvas pixels from a capture started after the press. A cursor or animation can trigger it. Verify the intended UI change separately. Run `node test-ramfb.mjs` for synthetic checks.
 
-In one headless Chromium run of Windows 11 ARM64 Setup with the 8 ns clock, 58 sampled shared capture durations before clicking Next had an 11 ms median and 46 ms maximum. These are capture times only. QEMU acknowledged the button press in 67 ms. The pointer appeared after 43 seconds. The language controls began disappearing after about 92 seconds. A Tab press preceded the click in this run. The 500 ms interaction goal remains unmet. This test covers Setup, not an installed Windows desktop.
+In one headless Chromium run of Windows 11 ARM64 Setup with the 8 ns clock, 58 sampled shared capture durations before clicking Next had an 11 ms median and 46 ms maximum. These are capture times only. QEMU acknowledged the button press in 67 ms. The pointer appeared after 43 seconds. The language controls began disappearing after about 92 seconds. A Tab press preceded the click in this run. The keyboard page settled about 501 seconds after the click. After over four minutes without a visible change, Enter on that page was acknowledged in 23 ms. The first changed frame arrived 19.4 seconds after Enter and took 12 ms to capture. The install/repair page settled after about 118 seconds. No installation was authorized. Page settling times use the last observed changed frame before a prolonged idle period. These separate runs do not isolate the effect of the reader from differences in host speed or Windows state.
+
+The 500 ms interaction goal remains unmet. This test covers Setup, not an installed Windows desktop.
 
 ## Run the launcher
 
