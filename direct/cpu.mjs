@@ -30,7 +30,10 @@ function compile(memory, body) {
     return new WebAssembly.Instance(module,{m:{r:memory}}).exports.f;
 }
 
-export function machine(bytes) {
+import {Ram,Mmu,Abort,BASE} from "./memory.mjs";
+export function machine(bytes,{ram=new Ram(),device}={}) {
+    const mmu = new Mmu(ram);
+    let far = 0n;
     const rom = new DataView(Uint8Array.from(bytes).buffer);
     const memory = new WebAssembly.Memory({initial:Math.ceil((256 + rom.byteLength)/65536)});
     new Uint8Array(memory.buffer,256).set(new Uint8Array(rom.buffer));
@@ -63,7 +66,8 @@ export function machine(bytes) {
         function boundary(fn) {
             return p === start ? fn : finish(i32(p));
         }
-        for (; p < start + 256; p += 4) {
+        const end = mmu.enabled ? Math.min(start+256, start+4096-start%4096) : start+256;
+        for (; p < end; p += 4) {
             if (p + 4 > rom.byteLength) break;
             const w = rom.getUint32(p,true), rd = w & 31, rn = w >>> 5 & 31;
             const is = (mask, value) => ((w & mask) >>> 0) === value;
@@ -98,15 +102,62 @@ export function machine(bytes) {
                 }
                 return finish([...i32(target),...i32(p + 4),...take,0x1b]);
             } else if (is(0xfffffc00,0x38401400) && rn !== 31 && rd !== rn) {
+                if (mmu.enabled) return boundary(() => {
+                    const addr=mmu.resolve(x[rn]);
+                    let byte;
+                    if (addr<rom.byteLength) byte=BigInt(rom.getUint8(addr));
+                    else if (addr>=BASE && addr<ram.end) byte=ram.load(addr,1);
+                    else throw new Abort(x[rn],false,0x10);
+                    if (rd!==31) x[rd]=byte;
+                    x[rn]++;
+                    return p+4;
+                });
                 // LDRB post-index #1. Check the full address before i32.wrap
                 // so high addresses cannot alias the ROM or register file.
                 body.push(...get(rn),...i64(rom.byteLength),0x5a,0x04,0x40,0x00,0x0b,
                     ...put(rd,[...get(rn),0xa7,0x31,0,...leb(256)]),
                     ...put(rn,[...get(rn),...i64(1),0x7c]));
-            } else if (is(0xfffffc00,0xb9000000) && rn !== 31) {
+            } else if (is(0x3f800000,0x39000000) && rn !== 31) {
+                const size = 1 << (w >>> 30);
+                const load = !!(w & 0x400000);
+                const offset = BigInt((w >>> 10 & 4095)*size);
                 return boundary(() => {
-                    if (x[rn] !== 0x09000000n) throw Error("Unknown MMIO");
-                    uart += String.fromCharCode(Number(x[rd] & 255n));
+                    const va = BigInt.asUintN(64,x[rn]+offset);
+                    if (va%BigInt(size)) throw new Abort(va,!load,0x21);
+                    const addr = mmu.resolve(va,!load);
+                    let value;
+                    if (addr>=BASE && addr+size<=ram.end) {
+                        if (load) value=ram.load(addr,size);
+                        else ram.store(addr,size,x[rd]);
+                    } else if (load && addr+size<=rom.byteLength) {
+                        value=size===8 ? rom.getBigUint64(addr,true) : BigInt(rom['getUint'+size*8](addr,true));
+                    } else if (addr===0x09000000 && size===4 && !load) {
+                        uart+=String.fromCharCode(Number(x[rd]&255n));
+                    } else if (device && size===4 && addr>=0xa000000 && addr<0xa000200) {
+                        if (load) value=BigInt(device.read(addr-0xa000000));
+                        else {
+                            const pending=device.write(addr-0xa000000,Number(x[rd]&0xffffffffn));
+                            if (pending) return pending.then(()=>p+4);
+                        }
+                    } else throw new Abort(va,!load,0x10);
+                    if (load && rd!==31) x[rd]=value;
+                    return p+4;
+                });
+            } else if (w===0xd5033f9f || w===0xd5033fdf) {
+                // DSB SY and ISB: single CPU, ordered device completion, no TLB.
+                return boundary(()=>p+4);
+            } else if (is(0xffffffe0,0xd5182000) || is(0xffffffe0,0xd5182040) ||
+                       is(0xffffffe0,0xd5181000) || is(0xffffffe0,0xd5386000)) {
+                return boundary(() => {
+                    switch (w & 0xffe0) {
+                        case 0x2000: mmu.root=x[rd]; break;
+                        case 0x2040: mmu.tcr=x[rd]; break;
+                        case 0x6000: if (rd!==31) x[rd]=far; break;
+                        case 0x1000:
+                            if (x[rd]&1n && mmu.tcr!==0x800019n) throw Error("Unsupported TCR");
+                            blocks.clear();
+                            mmu.enabled=!!(x[rd]&1n);
+                    }
                     return p+4;
                 });
             } else if (is(0xffffffe0,0xd518c000)) {
@@ -152,12 +203,31 @@ export function machine(bytes) {
         halted = exception = false;
         vbar = elr = esr = 0;
         uart = "";
-        while (!halted) {
-            if (--limit < 0) throw Error("Dispatch budget exhausted");
-            if (!blocks.has(pc)) blocks.set(pc,translate(pc));
-            pc = blocks.get(pc)(16384) >>> 0;
+        if (mmu.enabled) blocks.clear();
+        mmu.reset();
+        far=0n;
+        return resume();
+        function resume() {
+            while (!halted) {
+                if (--limit < 0) throw Error("Dispatch budget exhausted");
+                if (!blocks.has(pc)) blocks.set(pc,translate(pc));
+                if (mmu.enabled && mmu.resolve(BigInt(pc),false,true)!==pc)
+                    throw Error("Only identity-mapped ROM execution is supported");
+                try {
+                    const next = blocks.get(pc)(16384);
+                    if (typeof next !== "number") return next.then(target=>{pc=target; return resume();});
+                    pc=next>>>0;
+                } catch (e) {
+                    if (!(e instanceof Abort) || exception || !vbar) throw e;
+                    exception=true;
+                    far=e.address;
+                    esr=e.syndrome;
+                    elr=pc;
+                    pc=vbar+0x200;
+                }
+            }
+            return {x,uart,blocks:blocks.size};
         }
-        return {x,uart,blocks:blocks.size};
     }
     return run;
 }
