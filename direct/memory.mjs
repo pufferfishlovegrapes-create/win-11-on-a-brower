@@ -2,6 +2,8 @@
 export const BASE = 0x40000000;
 export class Ram {
     pages = new Map();
+    versions = new Map();
+    generation(addr) { return this.versions.get(Math.floor(addr/4096)) || 0; }
     constructor(size = 4 * 1024 ** 3) {
         if (!Number.isSafeInteger(size) || size <= 0 || size % 4096 || size > 2**36) throw RangeError("RAM size");
         this.end = BASE + size;
@@ -19,6 +21,7 @@ export class Ram {
             if (write) {
                 if (!data) this.pages.set(page,data=new Uint8Array(4096));
                 data.set(chunk,off);
+                this.versions.set(page,this.generation(at)+1);
             } else if (data) chunk.set(data.subarray(off,off+chunk.length));
             else chunk.fill(0);
             pos += chunk.length;
