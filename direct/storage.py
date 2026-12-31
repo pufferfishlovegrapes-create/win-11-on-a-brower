@@ -6,8 +6,8 @@ from playwright.sync_api import sync_playwright
 root = Path(__file__).resolve().parent
 dist = Path(os.getenv("UNKERNEL_ROOT", "../web-luix-thing")) / "dist"
 files = {"/direct/" + f: root / f for f in (
-    "cpu.mjs", "memory.mjs", "system-test.mjs", "block.mjs",
-    "execute.bin", "paging.bin", "write.bin", "read.bin")}
+    "cpu.mjs", "integer.mjs", "timer.mjs", "memory.mjs", "system-test.mjs", "block.mjs",
+    "control.bin", "timer.bin", "execute.bin", "paging.bin", "write.bin", "read.bin")}
 files.update({"/dist/" + f.relative_to(dist).as_posix(): f for f in dist.rglob("*.mjs")})
 
 
