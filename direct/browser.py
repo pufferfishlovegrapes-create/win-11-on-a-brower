@@ -10,7 +10,7 @@ with sync_playwright() as p:
     page = browser.new_page()
     page.on("console", lambda m: print(m.text, flush=True))
     page.on("pageerror", lambda e: print(e, flush=True))
-    for name in ("cpu.mjs", "test.mjs", "nested.mjs", "boot.bin", "exception.bin", "loop.bin"):
+    for name in ("cpu.mjs", "test.mjs", "nested.mjs", "boot.bin", "exception.bin", "loop.bin", "scan.bin"):
         page.route("**/direct/" + name, lambda r, request, name=name: r.fulfill(
             path=root / name, content_type="text/javascript" if name.endswith(".mjs") else "application/octet-stream"))
     page.goto("http://127.0.0.1:" + os.getenv("PORT","8080"))
