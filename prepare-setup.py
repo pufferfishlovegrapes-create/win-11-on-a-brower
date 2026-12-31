@@ -152,6 +152,6 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", type=Path, default=Path("setup.wsetup"))
     parser.add_argument("--bios", type=Path, default=Path("/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"))
     parser.add_argument("--timeout", type=int, default=2700, help="Setup wait in seconds")
-    parser.add_argument("--clock", choices=("standard","8ns"), default="standard")
+    parser.add_argument("--clock", choices=("standard","8ns"), default="8ns", help="match guest timing (default 8ns)")
     args = parser.parse_args()
     prepare(args.iso, args.output, args.bios, args.timeout, args.clock)
