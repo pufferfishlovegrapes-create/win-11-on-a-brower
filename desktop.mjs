@@ -36,7 +36,7 @@ export class RamDisk extends CowDisk {
     }
 }
 
-export function readOnlyDisk(file, progress) {
+export function readOnlyDisk(file, progress, label = "ISO") {
     let total = 0;
     let previousEnd = -1;
     let cacheStart = 0;
@@ -89,9 +89,9 @@ export function readOnlyDisk(file, progress) {
                     cursor += view.byteLength;
                 }
                 total += length;
-                if (progress) progress.textContent = `ISO reads: ${(total / 1048576).toFixed(3)} MiB · Last offset: ${offset}`;
+                if (progress) progress.textContent = `${label} reads: ${(total / 1048576).toFixed(3)} MiB · Last offset: ${offset}`;
             } catch (error) {
-                if (progress) progress.textContent = `ISO read failed at byte ${offset}: ${error.message}`;
+                if (progress) progress.textContent = `${label} read failed at byte ${offset}: ${error.message}`;
                 throw error;
             }
         },
@@ -121,20 +121,89 @@ const timingLabel = document.createElement("label");
 timingLabel.append("Installer clock ", timing);
 document.querySelector("#start").before(timingLabel);
 
+// Only use migration streams from your own trusted QEMU process. The trailer
+// catches format and ISO mix-ups. It does not authenticate VM state.
+async function openCheckpoint(file, iso) {
+    if (!iso) throw Error("Select the same Windows ISO used to create the checkpoint.");
+    const size = file.size - 4096;
+    if (size < 8 || size > 6 * 1024 ** 3) throw Error("Invalid Setup checkpoint size");
+    const header = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+    if (!header.every((n, i) => n === [81,69,86,77,0,0,0,3][i])) throw Error("Expected a QEMU migration file");
+    let info;
+    try {
+        info = JSON.parse(await file.slice(size).text());
+    } catch {
+        throw Error("Missing Setup checkpoint trailer");
+    }
+    if (info?.format !== "unkernel-setup-1" || info.bytes !== size || !/^10\.\d+\.\d+$/.test(info.version))
+        throw Error("Incompatible or truncated Setup checkpoint");
+    if (!globalThis.crypto?.subtle) throw Error("Checkpoint loading requires HTTPS or localhost");
+    const sample = new Uint8Array(2 * 1048576);
+    sample.set(new Uint8Array(await iso.slice(0, 1048576).arrayBuffer()));
+    sample.set(new Uint8Array(await iso.slice(iso.size - 1048576, iso.size).arrayBuffer()), 1048576);
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", sample));
+    const hex = Array.from(hash, n => n.toString(16).padStart(2, "0")).join("");
+    if (iso.size !== info.isoSize || hex !== info.isoSample)
+        throw Error("Checkpoint and ISO do not match. Select the original ARM64 ISO.");
+    // A virtio disk needs whole sectors. Exclude the trailer and pad only the last sector.
+    const disk = {
+        size: Math.ceil(size / 512) * 512,
+        slice(begin, end) {
+            if (end <= size) return file.slice(begin, end);
+            return new Blob([file.slice(begin, size), new Uint8Array(end - size)]);
+        }
+    };
+    const clock = info.clock ?? "standard";
+    if (clock !== "standard" && clock !== "8ns") throw Error("Unsupported checkpoint clock");
+    return {disk, version:info.version, clock};
+}
+
+const checkpointPicker = document.querySelector("#checkpoint");
+const clearCheckpoint = document.querySelector("#clear-checkpoint");
+function updateMode() {
+    const restore = !!checkpointPicker.files.length;
+    timing.disabled = restore;
+    timingLabel.hidden = restore;
+    clearCheckpoint.disabled = !restore;
+    document.querySelector("#start").textContent = restore ? "Resume Setup preview" : "Boot machine";
+}
+if (checkpointPicker && clearCheckpoint) {
+    checkpointPicker.onchange = updateMode;
+    clearCheckpoint.onclick = () => {
+        checkpointPicker.value = "";
+        updateMode();
+    };
+    updateMode();
+}
+
 async function boot() {
 
     const iso = document.querySelector("#media").files[0];
     if (iso && (!iso.size || iso.size % 2048)) throw Error("Select an intact ARM64 ISO");
+    const checkpointFile = document.querySelector("#checkpoint");
+    const saved = checkpointFile?.files[0];
+    const checkpoint = saved ? await openCheckpoint(saved, iso) : null;
+    if (checkpointFile) checkpointFile.disabled = true;
+    if (clearCheckpoint) clearCheckpoint.disabled = true;
+    document.querySelector("#media").disabled = true;
     document.querySelector("#start").disabled = true;
     timing.disabled = true;
     status.textContent = "Loading Debian and QEMU…";
     const [debian, tools] = await Promise.all([load("/debian.erofs"), load("/tools.tar")]);
-    const disks = [new RamDisk(), await systemDisk()];
+    const system = checkpoint ? new CowDisk(new ZeroBase(80 * 1024 ** 3)) : await systemDisk();
+    const disks = [new RamDisk(), system];
     if (iso) {
         const progress = document.createElement("p");
         progress.textContent = "Waiting for the first ISO read…";
         status.after(progress);
         disks.push(readOnlyDisk(iso, progress));
+    }
+    if (checkpoint) {
+        document.querySelector("#storage").textContent = "Setup preview · Temporary SATA disk. Changes disappear when the tab closes.";
+        const progress = document.createElement("p");
+        progress.id = "state";
+        status.after(progress);
+        disks.push(readOnlyDisk(checkpoint.disk, progress, "Checkpoint"));
     }
     const relay = new URL("/wisp/", location.href);
     relay.protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -151,7 +220,7 @@ async function boot() {
         }
     });
     try {
-        await displayMachine(vm, iso, tools, disks[0]);
+        await displayMachine(vm, iso, tools, disks[0], checkpoint);
     } finally {
         try {
             await vm.exec("sync", [], {user: "root"});
@@ -245,7 +314,7 @@ function bootTrace(vm, command, running, ram) {
     };
 }
 
-async function displayMachine(vm, iso, tools, ram) {
+async function displayMachine(vm, iso, tools, ram, checkpoint) {
     const unpack = await vm.exec("tar", ["xf", "-", "-C", "/tmp"], {
         user:"root", input:new Uint8Array(await tools.arrayBuffer())
     });
@@ -253,21 +322,24 @@ async function displayMachine(vm, iso, tools, ram) {
     status.textContent = "Starting ARM64 UEFI…";
     const media = iso ? "-drive if=none,id=cd,format=raw,readonly=on,media=cdrom,file=/dev/wdd -device usb-bot,id=optical -device scsi-cd,bus=optical.0,drive=cd,bootindex=1" : "";
     // A fixed virtual clock also changes guest timers. Keep it opt-in.
-    const slowCapture = timing.value === "64";
-    const clock = slowCapture ? "-icount shift=6,align=off,sleep=off"
+    const slowCapture = !checkpoint && timing.value === "64";
+    const clock = checkpoint ? (checkpoint.clock === "8ns" ? "-icount shift=3,align=off,sleep=off" : "")
+        : slowCapture ? "-icount shift=6,align=off,sleep=off"
         : timing.value === "512" ? "-icount shift=9,align=off,sleep=off" : "";
-    let bootSpace = timing.value === "512" && !!iso;
+    let bootSpace = !checkpoint && timing.value === "512" && !!iso;
+    const controller = checkpoint ? "-device ich9-ahci,id=sata -device ide-hd,bus=sata.0" : "-device nvme";
+    const incoming = checkpoint ? "-incoming defer" : "";
     const proc = await vm.spawn("bash", ["-ec", `
         cd /tmp
         export LD_LIBRARY_PATH=/tmp/usr/lib/aarch64-linux-gnu
         test "$(cat /sys/block/wdb/size)" = 8388608
         test "$(cat /sys/block/wdc/size)" = 167772160
-        exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg,thread=single ${clock} \\
+        exec usr/bin/qemu-system-aarch64 -M virt,memory-backend=ram -cpu max -accel tcg,thread=single ${clock} ${incoming} \\
             -object memory-backend-file,id=ram,size=4G,mem-path=/dev/wdb,share=on \\
             -smp 2 -m 4G -nodefaults -display none -L usr/share/seabios -device ramfb -qmp stdio -chardev ringbuf,id=uart,size=65536 -serial chardev:uart \\
             -bios usr/share/qemu-efi-aarch64/QEMU_EFI.fd -device qemu-xhci -device usb-kbd -device usb-tablet \\
             -netdev user,id=internet -device e1000e,netdev=internet,romfile= \\
-            -drive if=none,id=system,file=/dev/wdc,format=raw -device nvme,drive=system,serial=WIN11,bootindex=2 ${media}
+            -drive if=none,id=system,file=/dev/wdc,format=raw ${controller},drive=system,serial=WIN11,bootindex=2 ${media}
     `], {user:"root",pty:false});
     let active = true;
     const writer = proc.stdin.getWriter();
@@ -314,6 +386,31 @@ async function displayMachine(vm, iso, tools, ram) {
     proc.ended.then(() => disconnect(Error("QEMU stopped")));
     await command("qmp_capabilities");
     bootTrace(vm, command, () => active, ram);
+    if (checkpoint) {
+        status.textContent = "Restoring Windows Setup…";
+        const {qemu} = await command("query-version");
+        const version = [qemu.major, qemu.minor, qemu.micro].join(".");
+        if (checkpoint.version !== version)
+            throw Error(`Checkpoint needs QEMU ${checkpoint.version}. Guest has ${version}.`);
+        await command("migrate-incoming", {uri:"file:/dev/wde"});
+        while (active) {
+            const state = await command("query-status");
+            if (state.running) break;
+            if (state.status === "paused") {
+                const migration = await command("query-migrate");
+                if (migration.status === "completed") {
+                    await command("cont");
+                    break;
+                }
+                if (migration.status === "failed") throw Error(migration["error-desc"] || "Checkpoint restore failed");
+            } else if (state.status !== "inmigrate" && state.status !== "prelaunch") {
+                throw Error("Checkpoint restore stopped · " + state.status);
+            }
+            await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+        if (!active) throw Error("QEMU stopped during restore. Check the checkpoint and QEMU versions.");
+        document.querySelector("#state").textContent = "Checkpoint restored · Running in Unkernel";
+    }
     const adapters = await command("query-pci");
     console.log("QEMU network adapters", adapters.flatMap(bus =>
         bus.devices.filter(device => device.class_info.class === 0x0200)));
