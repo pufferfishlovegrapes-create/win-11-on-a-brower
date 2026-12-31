@@ -47,6 +47,12 @@ packages = package_index()
 output = io.BytesIO()
 with tarfile.open(fileobj=output, mode="w") as archive:
     archive.add("boot.bin")
+    if uefi:
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            reader = os.path.join(temp, "ramfb-reader")
+            subprocess.run([compiler, "-O3", "-static", "-s", "ramfb.c", "-o", reader], check=True)
+            archive.add(reader, arcname="ramfb-reader")
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for data in pool.map(unpack, [packages[name] for name in names]):
             with tarfile.open(fileobj=io.BytesIO(data)) as source:
