@@ -69,3 +69,28 @@ await transfer("read",disk);
 await transfer("read",{...disk,size:512},true);
 await transfer("write",{...disk,flush(){throw Error("Quota");}},true);
 console.log("Sparse RAM, fault recovery and VirtIO tests passed");
+
+const irq=machine(await fixture("timer"))();
+check(irq.uart==="\x1b\x05\x1b\x05" && irq.x[6]===0n && irq.x[8]===62500000n &&
+    irq.x[10]-irq.x[9]>=2097152n,"PPI 27 IRQ, EOI, rearm and return");
+const {Timer}=await import("./timer.mjs");
+const timer=new Timer();
+timer.access(0,false,1n);
+timer.access(0x10000,false,1n);
+timer.access(0x10004,false,255n);
+timer.access(0x100,false,1n<<27n);
+timer.sys(0xd51be300,10n);
+timer.sys(0xd51be320,3n);
+timer.count=11n;
+check(!timer.pending && timer.sys(0xd53be320)===7n,"Masked timer");
+timer.sys(0xd51be320,1n);
+check(timer.pending && timer.access(0x1000c,true,0n)===27 && !timer.pending,"Active timer");
+timer.access(0x10010,false,27n);
+check(timer.pending,"Level interrupt must reassert on EOI");
+timer.access(0x180,false,1n<<27n);
+check(!timer.pending,"Disabled timer PPI");
+console.log("Virtual timer and GICv2 IRQ tests passed");
+const control=machine(await fixture("control"))();
+check(control.uart==="\x33\x44\x45\x51\xce","Firmware integer and branch mismatch");
+await transfer("write",{...disk,readOnly:true},true);
+console.log("Control flow and read-only media tests passed");
