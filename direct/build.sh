@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-for name in boot exception loop scan paging execute; do
+for name in boot exception loop scan paging execute timer control; do
     src="$name.S"
     if [ "$name" = boot ]; then src=../boot.S; fi
     aarch64-linux-gnu-as "$src" -o "$name.o"
