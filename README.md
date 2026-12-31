@@ -1,10 +1,43 @@
 # Windows 11 ARM64 on Unkernel
 
-The nested ARM64 machine reaches the EDK II shell in Chromium. Windows Setup in the browser remains unverified. The direct QEMU comparison reached language selection. The display reads raw QEMU frames through Unkernel shared memory. Capture targets 20 ms between requests during changes and backs off on static screens. Achieved rates depend on emulation speed. Keyboard support covers letters, digits, arrows, Tab, Escape, Space, Backspace and Enter. USB tablet input is wired up. Windows pointer behavior is unverified and TPM is pending.
+**Chromium reached the Windows install/repair screen from a local Setup checkpoint.** A pointer click advanced from language to keyboard selection. Enter then opened the install/repair choices. This is a slow, disposable Setup preview. Installation, desktop startup, TPM, Windows networking and cold boot from the ISO alone remain unverified in the browser.
 
-![Chromium canvas showing UEFI and NVMe](uefi.svg)
+[Language](browser-setup.svg) · [Keyboard](browser-keyboard.svg) · [Install or repair](browser-setup-option.svg)
 
-## Run the experiment
+![Chromium running Windows Setup inside Unkernel after the keyboard test](browser-setup-option.svg)
+
+## Reproduce the Setup preview
+
+The preparation step runs headless QEMU locally on Linux. It boots the original ARM64 ISO, waits for the language page, saves the paused machine and exits. Chromium then runs an independent QEMU process inside Unkernel's Debian guest. No remote display connection is needed. Preparation is optional for the original ISO boot experiment below.
+
+1. Use a trusted [Microsoft Windows 11 ARM64 ISO](https://www.microsoft.com/software-download/windows11arm64). The tested image was English, build 26300.9457. Keep the ISO for the browser step.
+2. On Debian 13 with Python 3, install the local QEMU packages. The QEMU version must match the launcher, including the patch version. The test used Debian 10.0.13 QEMU packages. Use matching firmware. Allow at least 4 GiB for VM memory plus host overhead, and several GiB of free disk for the checkpoint.
+3. Run these commands from the project directory, replacing the example ISO path.
+
+```sh
+sudo apt-get install qemu-system-arm qemu-efi-aarch64 seabios
+python3 prepare-setup.py /path/to/Windows11_ARM64.iso -o setup.wsetup
+```
+
+4. Start the launcher using the instructions below. In Chromium, select the original ISO and expand **Resume a local Windows Setup checkpoint**. Choose your own `setup.wsetup` and press **Resume Setup preview**. Keep the tab in the foreground. The checkpoint supplies the clock setting.
+5. At the language page, click **Next** once. On the keyboard page, press **Enter** once. Allow several minutes per action. Stop at the install/repair choices. The preview uses a blank temporary 80 GiB SATA disk and loses changes on close. The ordinary NVMe disk is never mounted in this mode.
+
+**Only restore a checkpoint you created yourself.** It contains guest memory and can run guest code. Keep it private. The launcher compares ISO size and samples from the first and last MiB to catch mistakes. That check cannot authenticate a checkpoint. Use HTTPS or localhost. If the helper times out, check the screen layout, language, firmware and QEMU version. Detection expects the tested 800 × 600 layout. The helper refuses to save after a system disk write. NVMe is excluded because the tested QEMU controller blocks migration.
+
+### What was measured
+
+The 8 ns virtual clock (`-icount shift=3,align=off,sleep=off`) is the preview helper default. The standard clock restored the picture but did not demonstrate a successful input transition in the shorter test. Changing clock mode between save and restore failed, so the helper records the mode in the file.
+
+| Stage | Approximate elapsed time |
+| --- | --- |
+| Headless preparation, separate from the browser test | 23 min to language controls, plus saving |
+| Browser restore to language screen | 3 min |
+| Click Next to keyboard screen | 16–17 min |
+| Enter to install/repair choices | 3–4 min |
+
+These are observations from one instrumented Chromium run, not speed estimates for a particular PC. The test environment used a local range adapter for ISO and checkpoint bytes because it lacked disk space for both files. The source QEMU process had stopped before the browser resumed. Browser instrumentation logged QEMU input acknowledgments and captured guest frames. The separate file-format tests checked padding, metadata and ISO mismatch handling. The packaged CLI with a full local ISO and the two normal file pickers still needs an end-to-end test. The unchecked deletion box and zero system-disk writes were preserved.
+
+## Run the launcher
 
 Use Linux with Node 24, Python 3, curl, dpkg-deb, gcc-aarch64-linux-gnu and binutils-aarch64-linux-gnu. Set UNKERNEL_ROOT to a built [Unkernel checkout](https://github.com/pufferfishlovegrapes-create/web-luix-thing) containing dist/web.mjs, dist/unkernel.wasm and vendor/build/distro/debian.erofs. From this repository root run
 
@@ -24,9 +57,9 @@ Keep port 8080 private. The gateway checks browser origins but has no user authe
 
 Chromium testing confirmed the Wisp handshake, Debian default route and emulated PCI Ethernet controller. A Debian HTTPS probe failed with a Wisp network error. Windows internet access remains unverified.
 
-Look for ARM64 UART in the browser console while booting. Firmware exceptions also appear in the page log. The TianoCore logo indicates firmware execution only. Windows Setup and desktop operation remain unconfirmed.
+Look for ARM64 UART in the browser console while booting. Firmware exceptions also appear in the page log. The TianoCore logo indicates firmware execution only. The cold boot path has yet to reach the Setup controls.
 
-## ARM64 installer timing test
+## Earlier ISO-only boot tests
 
 If the default boot reports a synchronous exception at 0x13F639A48, reload the launcher, choose your ARM64 ISO, select **Experimental · 512 ns per instruction** under **Installer clock**, then click **Boot machine**. Focus the canvas and press Space once at the DVD prompt. This mode changes the guest clock for the entire session (`-icount shift=9,align=off,sleep=off`) and holds the first Space for 500 guest milliseconds. It may affect timer-sensitive software. Its reliability is unknown.
 
@@ -50,7 +83,7 @@ Click **Full screen** after QEMU starts. Press Escape to leave fullscreen. The c
 
 A separate Chromium firmware test verified that the 800 × 600 image occupied 960 × 720 in a 1280 × 720 viewport and 600 × 450 in a 600 × 900 viewport. Keyboard focus stayed on the canvas.
 
-An extended instrumented Windows ISO run using experimental timing reached 10,475 seconds of elapsed time with 50,499 changed canvas frames at the last sample. Both virtual CPUs were sampled executing in the Windows kernel address range. The displayed image remained the firmware logo with a moving spinner. At approximately 27 and 171 minutes, QMP reported identical disk totals of 5,632 bytes read and 512 bytes written on the system disk and 642,406,400 bytes read on the CD. Windows PE can work from RAM, so these counters alone cannot identify a stall. Graphical Setup, desktop and Windows input remain unverified. A useful next test is a Windows PE boot trace that identifies the last completed driver initialization.
+An extended instrumented Windows ISO run using experimental timing reached 10,475 seconds of elapsed time with 50,499 changed canvas frames at the last sample. Both virtual CPUs were sampled executing in the Windows kernel address range. The displayed image remained the firmware logo with a moving spinner. At approximately 27 and 171 minutes, QMP reported identical disk totals of 5,632 bytes read and 512 bytes written on the system disk and 642,406,400 bytes read on the CD. Windows PE can work from RAM, so these counters alone cannot identify a stall. This was a cold boot test. The separate checkpoint test above reached Setup.
 
 ## Windows PE comparison and diagnostics
 
