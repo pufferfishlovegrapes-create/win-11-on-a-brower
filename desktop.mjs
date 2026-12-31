@@ -314,6 +314,72 @@ function bootTrace(vm, command, running, ram) {
     };
 }
 
+// QEMU 10 serializes ramfb as a packed big-endian RAMFBCfg. Only try the
+// fixed Setup mode on virt. Confirm every pixel against QEMU before use.
+async function setupOffset(disk) {
+    const tail = new DataView(await disk.slice(Math.max(0, disk.size - 2097152), disk.size).arrayBuffer());
+    let found;
+    for (let i = 8; i + 20 <= tail.byteLength; i++) {
+        if (tail.getUint32(i) !== 0x34325258 || tail.getUint32(i + 4) ||
+            tail.getUint32(i + 8) !== 800 || tail.getUint32(i + 12) !== 600 ||
+            ![0,3200].includes(tail.getUint32(i + 16))) continue;
+        const offset = Number(tail.getBigUint64(i - 8) - 0x40000000n);
+        if (offset < 0 || offset > 2 ** 32 - 1920000 || offset % 4096) continue;
+        if (found !== undefined && found !== offset) return;
+        found = offset;
+    }
+    return found;
+}
+
+async function setupReader(vm, disk, image) {
+    const offset = await setupOffset(disk);
+    if (offset === undefined) return;
+    const file = await vm.shm.create("setup.raw", 1920000);
+    let writer;
+    async function close() {
+        await writer?.close().catch(() => {});
+        await file.close().catch(error => console.warn("Framebuffer close failed", error));
+    }
+    try {
+        const proc = await vm.spawn("/tmp/ramfb-reader", [String(offset)], {user:"root",pty:false});
+        writer = proc.stdin.getWriter();
+        const reader = proc.stdout.getReader();
+        const request = Uint8Array.of(1);
+        async function capture(verify = false) {
+            await writer.write(request);
+            const reply = new Uint8Array(4);
+            for (let used = 0; used < 4;) {
+                const {value, done} = await reader.read();
+                if (done) throw Error("Framebuffer reader stopped");
+                reply.set(value, used);
+                used += value.length;
+            }
+            const range = new DataView(reply.buffer);
+            const first = verify ? 0 : range.getUint16(0, true);
+            const last = verify ? 600 : range.getUint16(2, true);
+            if (last < first || last > 600) throw Error("Invalid framebuffer region");
+            if (last === first) return false;
+            const bytes = await file.read(first * 3200, (last-first) * 3200);
+            const rgba = image.data;
+            let changed = false;
+            for (let i = 0, j = first * 3200; i < bytes.length; i += 4, j += 4) {
+                if (rgba[j] === bytes[i+2] && rgba[j+1] === bytes[i+1] && rgba[j+2] === bytes[i]) continue;
+                if (verify) throw Error("Setup pixels differ from QEMU");
+                changed = true;
+                rgba[j] = bytes[i+2];
+                rgba[j+1] = bytes[i+1];
+                rgba[j+2] = bytes[i];
+            }
+            return changed;
+        }
+        await capture(true);
+        return {capture, close};
+    } catch (error) {
+        await close();
+        throw error;
+    }
+}
+
 async function displayMachine(vm, iso, tools, ram, checkpoint) {
     const unpack = await vm.exec("tar", ["xf", "-", "-C", "/tmp"], {
         user:"root", input:new Uint8Array(await tools.arrayBuffer())
@@ -454,8 +520,14 @@ async function displayMachine(vm, iso, tools, ram, checkpoint) {
     const displayStart = performance.now();
     let nextFrame = 0;
     let unchanged = 0;
+    let lastInput = -Infinity, pendingInput, response;
     function input(name, args) {
         if (!active) return;
+        lastInput = performance.now();
+        if (name === "send-key" || args.events.some(e => e.type === "btn" && e.data.down)) {
+            pendingInput = lastInput;
+            response = undefined;
+        }
         nextFrame = 0;
         unchanged = 0;
         return command(name, args).catch(error => { output.textContent = error.message; });
@@ -526,20 +598,9 @@ async function displayMachine(vm, iso, tools, ram, checkpoint) {
     const context = canvas.getContext("2d");
     let image;
     let captures = 0, updates = 0, lastChange = 0, reported = -Infinity;
-    while (active) {
-        const now = await new Promise(requestAnimationFrame);
-        if (now < nextFrame || document.hidden || !active) continue;
-        // Keep only one capture in flight. Back off on static screens so
-        // firmware and Setup get CPU time even on the single-CPU kernel.
-        const interval = slowCapture ? (now - displayStart > 300000 ? 1500 : 200)
-            : unchanged >= 4 ? 450 : 20;
-        nextFrame = now - nextFrame > interval ? now + interval : nextFrame + interval;
-        try {
-            await command("screendump", {filename: "/dev/shm/display.ppm", format: "ppm"});
-        } catch (error) {
-            if (!active) break;
-            throw error;
-        }
+    let fast, attempted = false, checkAt = 0;
+    async function screenshot() {
+        await command("screendump", {filename: "/dev/shm/display.ppm", format: "ppm"});
         const file = await vm.shm.open("display.ppm");
         let bytes;
         try {
@@ -566,6 +627,40 @@ async function displayMachine(vm, iso, tools, ram, checkpoint) {
             image.data[j + 1] = bytes[i + 1];
             image.data[j + 2] = bytes[i + 2];
         }
+        return changed;
+    }
+    while (active) {
+        const now = await new Promise(requestAnimationFrame);
+        if (now < nextFrame || document.hidden || !active) continue;
+        // Keep only one capture in flight. Back off on static screens so
+        // firmware and Setup get CPU time even on the single-CPU kernel.
+        let interval = unchanged >= 4 ? (fast ? 120 : 450) : 20;
+        if (slowCapture) interval = now - displayStart > 300000 ? 1500 : 200;
+        if (fast && now - lastInput < 1000) interval = 32;
+        nextFrame = now - nextFrame > interval ? now + interval : nextFrame + interval;
+        let changed;
+        const started = performance.now();
+        try {
+            if (fast && now >= checkAt) {
+                // Detect framebuffer relocation or a mode change after boot.
+                changed = await screenshot();
+                checkAt = now + 30000;
+                if (image.width !== 800 || image.height !== 600) throw Error("Display mode changed");
+                await fast.capture(true);
+            } else if (fast) {
+                changed = await fast.capture();
+            } else {
+                changed = await screenshot();
+            }
+        } catch (error) {
+            if (!active) break;
+            if (!fast) throw error;
+            console.warn("Falling back to QEMU display", error);
+            await fast.close();
+            fast = null;
+            changed = await screenshot() || changed;
+        }
+        const {width, height} = image;
         captures++;
         const captured = performance.now();
         if (changed) {
@@ -575,7 +670,9 @@ async function displayMachine(vm, iso, tools, ram, checkpoint) {
         if (metrics && captured - reported >= 1000) {
             reported = captured;
             const age = Math.floor((captured - lastChange) / 1000);
-            metrics.textContent = `${width} × ${height} · ${captures} captures · ${updates} visible changes · Last change ${age}s ago`;
+            const delay = pendingInput !== undefined ? " · Awaiting pixel change" :
+                response !== undefined ? ` · Input to next pixel change ${response} ms` : "";
+            metrics.textContent = `${width} × ${height} · ${captures} captures · ${updates} visible changes · Last change ${age}s ago · ${fast ? "Shared RAM" : "QEMU"}${delay}`;
         }
         if (!changed) {
             unchanged++;
@@ -584,11 +681,26 @@ async function displayMachine(vm, iso, tools, ram, checkpoint) {
         unchanged = 0;
         nextFrame = Math.min(nextFrame, now + 20);
         context.putImageData(image, 0, 0);
+        // This includes unrelated animations. It is not proof of a UI response.
+        if (pendingInput !== undefined && started >= pendingInput) {
+            response = Math.round(performance.now() - pendingInput);
+            pendingInput = undefined;
+            reported = -Infinity;
+        }
+        if (checkpoint && !attempted && width === 800 && height === 600) {
+            attempted = true;
+            try {
+                fast = await setupReader(vm, checkpoint.disk, image);
+                checkAt = performance.now() + 30000;
+            } catch (error) {
+                console.warn("Using QEMU display", error);
+            }
+        }
         status.textContent = fault || (image.width === 640 && image.height === 480
             ? "Display connected · Waiting for firmware"
             : "Live display · Click the screen to use the keyboard");
     }
-
+    await fast?.close();
 }
 document.querySelector("#start").onclick = () => navigator.locks.request(
     "windows11-arm64", {ifAvailable:true}, async lock => {
