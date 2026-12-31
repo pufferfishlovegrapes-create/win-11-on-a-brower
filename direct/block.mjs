@@ -27,7 +27,7 @@ export class Block {
             case 4: return 2;
             case 8: return 2;
             case 12: return 0x554d4551;
-            case 0x10: return this.reg[0x14/4]===1 ? 1 : 0;
+            case 0x10: return this.reg[0x14/4]===1 ? 1 : this.reg[0x14/4]===0 && this.disk.readOnly ? 32 : 0;
             case 0x34: return this.reg[0x30/4]===0 ? 128 : 0;
             case 0x100: return sectors>>>0;
             case 0x104: return Math.floor(sectors/2**32);
@@ -94,7 +94,7 @@ export class Block {
         const type=this.ram.load(header.addr,4);
         const start=this.ram.load(header.addr+8,8)*512n;
         const size=chain.reduce((sum,d)=>sum+d.len,0);
-        if (type>1n || !size || size%512 || size>1048576 || start+BigInt(size)>BigInt(this.disk.size)
+        if ((type===1n && this.disk.readOnly) || type>1n || !size || size%512 || size>1048576 || start+BigInt(size)>BigInt(this.disk.size)
             || chain.some(d=>d.writable!==(type===0n))) throw Error("Invalid block request");
         const buffers=chain.map(d=>new Uint8Array(d.len));
         if (type===0n) {
