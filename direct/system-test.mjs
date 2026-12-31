@@ -21,6 +21,8 @@ check(ram.load(ram.end-8,8)===0xfedcba9876543210n && ram.load(BASE+4095,4)===0x1
 expect(()=>ram.store(ram.end-1,2,0n),RangeError);
 expect(()=>ram.load(BASE-1,1),RangeError);
 
+const execute=machine(await fixture("execute"));
+check(execute().uart==="AB" && execute().uart==="AB","Stale RAM instructions");
 const paged=new Ram();
 const result=machine(await fixture("paging"),{ram:paged})();
 check(result.uart==="\x07\x20lb" && result.x[11]===0x96000007n &&
