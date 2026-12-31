@@ -12,7 +12,7 @@ function leb(value, signed = false) {
     }
 }
 const sized = bytes => [...leb(bytes.length), ...bytes];
-const i32 = n => [0x41, ...leb(n, true)];
+const i32 = n => [0x41, ...leb(n|0, true)];
 const i64 = n => [0x42, ...leb(BigInt.asIntN(64, BigInt(n)), true)];
 const reload = r => r === 31 ? i64(0) : [...i32(r*8), 0x29,3,0];
 const spill = (r, expr) => r === 31 ? [...expr,0x1a] : [...i32(r*8), ...expr, 0x37,3,0];
@@ -41,7 +41,7 @@ export function machine(bytes,{ram=new Ram(),device}={}) {
     const blocks = new Map();
     let pc = 0, uart = "", halted = false;
     let vbar = 0, elr = 0, esr = 0, exception = false;
-    function translate(start) {
+    function translate(start,physical) {
         let p = start;
         const body = [0x03,0x40]; // loop
         // Keep guest registers in i64 locals across backedges. Local zero
@@ -66,10 +66,13 @@ export function machine(bytes,{ram=new Ram(),device}={}) {
         function boundary(fn) {
             return p === start ? fn : finish(i32(p));
         }
-        const end = mmu.enabled ? Math.min(start+256, start+4096-start%4096) : start+256;
+        // One physical page per block, including branches into an alias.
+        const end = Math.min(start+256, start+4096-start%4096);
         for (; p < end; p += 4) {
-            if (p + 4 > rom.byteLength) break;
-            const w = rom.getUint32(p,true), rd = w & 31, rn = w >>> 5 & 31;
+            const at = physical+(p-start);
+            if (at+4>rom.byteLength && (at<BASE || at+4>ram.end)) break;
+            const w = at>=BASE ? Number(ram.load(at,4)) : rom.getUint32(at,true);
+            const rd = w & 31, rn = w >>> 5 & 31;
             const is = (mask, value) => ((w & mask) >>> 0) === value;
             const wide = w >>> 31;
             if (is(0x1f800000,0x12800000) && (w >>> 29 & 3) >= 2) {
@@ -87,6 +90,14 @@ export function machine(bytes,{ram=new Ram(),device}={}) {
             } else if (is(0x9f000000,0x10000000)) {
                 const delta = ((w << 8 >> 13) * 4) + (w >>> 29 & 3);
                 body.push(...put(rd,i64(p + delta)));
+            } else if ((is(0xfffffc1f,0xd61f0000) || is(0xfffffc1f,0xd65f0000)) && rn!==31) {
+                return boundary(()=>{
+                    if (x[rn]>0xffffffffn || x[rn]%4n) throw Error("Unsupported branch target");
+                    return Number(x[rn]);
+                });
+            } else if (is(0xffffffe0,0xd50b7b20) || is(0xffffffe0,0xd50b7520)) {
+                // DC CVAU and IC IVAU: RAM writes already invalidate the page.
+                return boundary(()=>p+4);
             } else if (is(0xfc000000,0x14000000)) {
                 return finish(i32(p + (w << 6 >> 4)));
             } else if (is(0x7e000000,0x34000000)) {
@@ -210,11 +221,15 @@ export function machine(bytes,{ram=new Ram(),device}={}) {
         function resume() {
             while (!halted) {
                 if (--limit < 0) throw Error("Dispatch budget exhausted");
-                if (!blocks.has(pc)) blocks.set(pc,translate(pc));
-                if (mmu.enabled && mmu.resolve(BigInt(pc),false,true)!==pc)
-                    throw Error("Only identity-mapped ROM execution is supported");
+                const physical=mmu.enabled ? mmu.resolve(BigInt(pc),false,true) : pc;
+                const version=physical>=BASE ? ram.generation(physical) : 0;
+                let block=blocks.get(pc);
+                if (!block || block.physical!==physical || block.version!==version) {
+                    block={physical,version,run:translate(pc,physical)};
+                    blocks.set(pc,block);
+                }
                 try {
-                    const next = blocks.get(pc)(16384);
+                    const next = block.run(16384);
                     if (typeof next !== "number") return next.then(target=>{pc=target; return resume();});
                     pc=next>>>0;
                 } catch (e) {
