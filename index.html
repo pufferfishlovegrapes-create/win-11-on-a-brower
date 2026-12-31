@@ -27,6 +27,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 <p>Choose a local ARM64 ISO for Setup or leave it empty to test firmware. The 80 GiB disk is saved in this browser. Shut down before closing the tab. Clearing site data deletes the disk.</p>
 <p id="storage" role="alert"></p>
 <div class="controls"><input type="file" accept=".iso" id="media" aria-label="Windows ARM64 ISO"><button id="start">Boot machine</button></div>
+<details id="restore">
+<summary>Resume a local Windows Setup checkpoint</summary>
+<p>Use only a checkpoint you generated yourself with prepare-setup.py. Select its original ISO above. This preview uses a temporary SATA disk. Changes are lost on close. Clear the checkpoint to use the saved NVMe disk.</p>
+<input type="file" accept=".wsetup" id="checkpoint" aria-label="Trusted local Setup checkpoint">
+<button type="button" id="clear-checkpoint">Clear checkpoint</button>
+</details>
 <p id="status">Ready</p>
 <div id="screen"><canvas tabindex="0" aria-label="ARM64 guest display"></canvas></div>
 <p id="metrics">Waiting for the first guest frame</p>
