@@ -37,9 +37,17 @@ The 8 ns virtual clock (`-icount shift=3,align=off,sleep=off`) is the preview he
 
 These are observations from one instrumented Chromium run, not speed estimates for a particular PC. The test environment used a local range adapter for ISO and checkpoint bytes because it lacked disk space for both files. The source QEMU process had stopped before the browser resumed. Browser instrumentation logged QEMU input acknowledgments and captured guest frames. The separate file-format tests checked padding, metadata and ISO mismatch handling. The packaged CLI with a full local ISO and the two normal file pickers still needs an end-to-end test. The unchecked deletion box and zero system-disk writes were preserved.
 
+### Shared display and latency
+
+Restart the launcher after updating so the UEFI tools include the ARM64 reader. On a trusted Setup restore, the browser checks for an 800 × 600 XRGB8888 ramfb configuration in the last 2 MiB of the migration stream. It compares the first frame against QEMU, then reads changed rows from a Linux shared memory file. The guest helper maps the Windows RAM backing device read-only. QEMU still handles input. The browser rechecks the display every 30 seconds and switches back to screenshots on mismatch or reader failure. Other modes use QEMU screenshots.
+
+The on-screen timer measures a key or left button press to the next changed canvas pixels from a capture started after the press. A cursor or animation can trigger it. Verify the intended UI change separately. Run `node test-ramfb.mjs` for synthetic checks.
+
+In one headless Chromium run of Windows 11 ARM64 Setup with the 8 ns clock, 58 sampled shared capture durations before clicking Next had an 11 ms median and 46 ms maximum. These are capture times only. QEMU acknowledged the button press in 67 ms. The pointer appeared after 43 seconds. The language controls began disappearing after about 92 seconds. A Tab press preceded the click in this run. The 500 ms interaction goal remains unmet. This test covers Setup, not an installed Windows desktop.
+
 ## Run the launcher
 
-Use Linux with Node 24, Python 3, curl, dpkg-deb, gcc-aarch64-linux-gnu and binutils-aarch64-linux-gnu. Set UNKERNEL_ROOT to a built [Unkernel checkout](https://github.com/pufferfishlovegrapes-create/web-luix-thing) containing dist/web.mjs, dist/unkernel.wasm and vendor/build/distro/debian.erofs. From this repository root run
+Use Linux with Node 24, Python 3, curl, dpkg-deb, gcc-aarch64-linux-gnu, libc6-dev-arm64-cross and binutils-aarch64-linux-gnu. Set UNKERNEL_ROOT to a built [Unkernel checkout](https://github.com/pufferfishlovegrapes-create/web-luix-thing) containing dist/web.mjs, dist/unkernel.wasm and vendor/build/distro/debian.erofs. From this repository root run
 
 ```sh
 export UNKERNEL_ROOT=../web-luix-thing
