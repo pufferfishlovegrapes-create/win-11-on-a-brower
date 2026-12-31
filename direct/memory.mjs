@@ -37,7 +37,7 @@ export class Ram {
             const data=this.pages.get(Math.floor(addr/4096));
             if (!data) return 0n;
             if(n===1) return BigInt(data[addr%4096]);
-            const view=new DataView(data.buffer);
+            const view=data.view ??= new DataView(data.buffer);
             return n===8?view.getBigUint64(addr%4096,true):
                 BigInt(n===4?view.getUint32(addr%4096,true):view.getUint16(addr%4096,true));
         }
@@ -45,6 +45,18 @@ export class Ram {
         return n===8 ? view.getBigUint64(0,true) : BigInt(view['getUint'+n*8](0,true));
     }
     store(addr,n,value) {
+        if (addr%4096+n<=4096) {
+            this.check(addr,n);
+            const page=Math.floor(addr/4096), off=addr%4096;
+            let data=this.pages.get(page);
+            if (!data) this.pages.set(page,data=new Uint8Array(4096));
+            const view=data.view ??= new DataView(data.buffer);
+            if(n===8) view.setBigUint64(off,value,true);
+            else view['setUint'+n*8](off,Number(BigInt.asUintN(n*8,value)),true);
+            if (this.tables.has(page)) this.tableVersion++;
+            this.versions.set(page,(this.versions.get(page)||0)+1);
+            return;
+        }
         const view = new DataView(new ArrayBuffer(n));
         if (n===8) view.setBigUint64(0,value,true);
         else view['setUint'+n*8](0,Number(BigInt.asUintN(n*8,value)),true);
