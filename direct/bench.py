@@ -8,7 +8,7 @@ root = Path(__file__).resolve().parent
 base = "f0444aadd8fd053bb91b612ad3600a589287c259"
 old = subprocess.check_output(["git", "show", base + ":direct/cpu.mjs"], cwd=root)
 files = {name: (root / name).read_bytes() for name in
-         ("memory.mjs", "cpu.mjs", "test.mjs", "boot.bin", "exception.bin", "loop.bin", "scan.bin")}
+         ("integer.mjs", "timer.mjs", "memory.mjs", "cpu.mjs", "test.mjs", "boot.bin", "exception.bin", "loop.bin", "scan.bin")}
 files["baseline.mjs"] = old
 
 
