@@ -14,8 +14,8 @@ function leb(value, signed = false) {
 const sized = bytes => [...leb(bytes.length), ...bytes];
 const i32 = n => [0x41, ...leb(n, true)];
 const i64 = n => [0x42, ...leb(BigInt.asIntN(64, BigInt(n)), true)];
-const get = r => r === 31 ? i64(0) : [...i32(r*8), 0x29,3,0];
-const put = (r, expr) => r === 31 ? [...expr,0x1a] : [...i32(r*8), ...expr, 0x37,3,0];
+const reload = r => r === 31 ? i64(0) : [...i32(r*8), 0x29,3,0];
+const spill = (r, expr) => r === 31 ? [...expr,0x1a] : [...i32(r*8), ...expr, 0x37,3,0];
 const narrow = [0xa7,0xad]; // wrap i64 to i32 and zero-extend
 
 function compile(memory, body) {
@@ -25,14 +25,15 @@ function compile(memory, body) {
         2,...sized([1,1,109,1,114,2,0,1]), // m.r memory
         3,...sized([1,0]),
         7,...sized([1,1,102,0,0]),
-        10,...sized([1,...sized([0,...body,0x0b])])
+        10,...sized([1,...sized([1,31,0x7e,...body,0x0b])])
     ]));
     return new WebAssembly.Instance(module,{m:{r:memory}}).exports.f;
 }
 
 export function machine(bytes) {
     const rom = new DataView(Uint8Array.from(bytes).buffer);
-    const memory = new WebAssembly.Memory({initial:1});
+    const memory = new WebAssembly.Memory({initial:Math.ceil((256 + rom.byteLength)/65536)});
+    new Uint8Array(memory.buffer,256).set(new Uint8Array(rom.buffer));
     const x = new BigUint64Array(memory.buffer,0,32);
     const blocks = new Map();
     let pc = 0, uart = "", halted = false;
@@ -40,7 +41,24 @@ export function machine(bytes) {
     function translate(start) {
         let p = start;
         const body = [0x03,0x40]; // loop
-        const finish = next => compile(memory,[...body,0x0b,...next]);
+        // Keep guest registers in i64 locals across backedges. Local zero
+        // is the i32 fuel counter. All normal exits share the writeback.
+        const reads = new Set(), writes = new Set();
+        function get(r) {
+            if (r === 31) return i64(0);
+            if (!writes.has(r)) reads.add(r);
+            return [0x20,r+1];
+        }
+        function put(r,expr) {
+            if (r === 31) return [...expr,0x1a];
+            writes.add(r);
+            return [...expr,0x21,r+1];
+        }
+        function finish(next) {
+            const init = [...reads].flatMap(r => [...reload(r),0x21,r+1]);
+            const save = [...writes].flatMap(r => spill(r,[0x20,r+1]));
+            return compile(memory,[...init,...body,0x0b,...next,...save]);
+        }
         // Side effects end a block. Dispatch these individually in JS.
         function boundary(fn) {
             return p === start ? fn : finish(i32(p));
@@ -74,17 +92,17 @@ export function machine(bytes) {
                 if (target === start) {
                     // Bound native backedges so a guest cannot monopolize the thread.
                     body.push(...take,0x04,0x40,0x20,0,...i32(1),0x6b,0x22,0,
-                        0x0d,1,...i32(start),0x0f,0x0b);
-                    return finish(i32(p + 4));
+                        0x0d,1,0x0b);
+                    // Zero fuel means the branch was taken and must resume at start.
+                    return finish([...i32(p+4),...i32(start),0x20,0,0x1b]);
                 }
                 return finish([...i32(target),...i32(p + 4),...take,0x1b]);
             } else if (is(0xfffffc00,0x38401400) && rn !== 31 && rd !== rn) {
-                return boundary(() => {
-                    const b = rom.getUint8(Number(x[rn]));
-                    if (rd !== 31) x[rd] = BigInt(b);
-                    x[rn]++;
-                    return p+4;
-                });
+                // LDRB post-index #1. Check the full address before i32.wrap
+                // so high addresses cannot alias the ROM or register file.
+                body.push(...get(rn),...i64(rom.byteLength),0x5a,0x04,0x40,0x00,0x0b,
+                    ...put(rd,[...get(rn),0xa7,0x31,0,...leb(256)]),
+                    ...put(rn,[...get(rn),...i64(1),0x7c]));
             } else if (is(0xfffffc00,0xb9000000) && rn !== 31) {
                 return boundary(() => {
                     if (x[rn] !== 0x09000000n) throw Error("Unknown MMIO");
